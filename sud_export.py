@@ -351,19 +351,28 @@ def pdf_text(s: str) -> str:
 def write_pdf(path: Path, rows: list[list[str]], html_path: Path | None = None) -> None:
     if html_path:
         if shutil.which("libreoffice"):
-            subprocess.run(["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", str(path.parent), str(html_path)], check=True, timeout=180)
-            converted = path.parent / f"{html_path.stem}.pdf"
-            if converted != path and converted.exists():
-                converted.replace(path)
-            if path.exists():
-                return
+            try:
+                subprocess.run(["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", str(path.parent), str(html_path)], check=True, timeout=180)
+                converted = path.parent / f"{html_path.stem}.pdf"
+                if converted != path and converted.exists():
+                    converted.replace(path)
+                if path.exists():
+                    return
+            except subprocess.SubprocessError:
+                pass
         if shutil.which("wkhtmltopdf"):
-            subprocess.run(["wkhtmltopdf", "--orientation", "Landscape", str(html_path), str(path)], check=True, timeout=180)
-            return
+            try:
+                subprocess.run(["wkhtmltopdf", "--orientation", "Landscape", str(html_path), str(path)], check=True, timeout=180)
+                return
+            except subprocess.SubprocessError:
+                pass
         browser = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
         if browser:
-            subprocess.run([browser, "--headless", "--disable-gpu", f"--print-to-pdf={path}", str(html_path)], check=True, timeout=180)
-            return
+            try:
+                subprocess.run([browser, "--headless", "--disable-gpu", f"--print-to-pdf={path}", str(html_path)], check=True, timeout=180)
+                return
+            except subprocess.SubprocessError:
+                pass
     lines = [" | ".join(row[:8]) for row in rows[:200]]
     content = ["BT /F1 8 Tf 40 800 Td"]
     for line in lines:

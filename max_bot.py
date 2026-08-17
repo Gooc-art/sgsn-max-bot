@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -57,6 +58,9 @@ class Job:
 sessions: dict[str, Session] = {}
 jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
+menu_lock = threading.RLock()
+processed_callbacks: dict[str, float] = {}
+CALLBACK_TTL_SECONDS = 5 * 60
 
 
 def request(method: str, path: str, params: dict | None = None, body: dict | None = None) -> dict:
@@ -129,17 +133,30 @@ def send_text(target: dict, text: str, buttons: list[list[tuple[str, str]]] | No
     return response
 
 
+def menu_edit_is_permanent(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in {400, 403, 404}
+    text = str(exc).lower()
+    return any(part in text for part in ("wrong.author", "not found", "not_found", "404"))
+
+
 def show_menu(target: dict, text: str, buttons: list[list[tuple[str, str]]]) -> None:
-    sess = sessions.setdefault(session_key(target), Session())
-    body = {"text": text[:4000], "attachments": [keyboard(buttons)]}
-    if sess.menu_message_id:
-        try:
-            request("PUT", "/messages", {"message_id": sess.menu_message_id}, body)
-            time.sleep(0.55)
-            return
-        except Exception:
-            pass
-    sess.menu_message_id = message_id(send_text(target, text, buttons))
+    with menu_lock:
+        sess = sessions.setdefault(session_key(target), Session())
+        body = {"text": text[:4000], "attachments": [keyboard(buttons)]}
+        if sess.menu_message_id:
+            try:
+                response = request("PUT", "/messages", {"message_id": sess.menu_message_id}, body)
+                if response.get("success") is False:
+                    raise RuntimeError(response.get("message") or "menu edit failed")
+                time.sleep(0.55)
+                return
+            except Exception as exc:
+                if not menu_edit_is_permanent(exc):
+                    print(f"menu edit error: {exc}", file=sys.stderr)
+                    return
+                sess.menu_message_id = None
+        sess.menu_message_id = message_id(send_text(target, text, buttons))
 
 
 def answer_callback(callback_id: str, text: str = "") -> None:
@@ -158,18 +175,26 @@ def ack_callback(callback_id: str) -> None:
         threading.Thread(target=run, daemon=True).start()
 
 
+def safe_ack_callback(callback_id: str) -> None:
+    try:
+        ack_callback(callback_id)
+    except Exception as exc:
+        print(f"callback answer error: {exc}", file=sys.stderr)
+
+
 def upload_and_send_file(target: dict, path: Path, caption: str) -> None:
     upload = request("POST", "/uploads", {"type": "file"})
     payload = multipart_upload(upload["url"], path)
     body = {"text": caption, "attachments": [{"type": "file", "payload": payload}]}
-    for delay in (1, 2, 4):
+    delays = (1, 2, 4, 8, 16)
+    for delay in delays:
         time.sleep(delay)
         try:
             request("POST", "/messages", target_params(target), body)
             time.sleep(0.55)
             return
         except Exception:
-            if delay == 4:
+            if delay == delays[-1]:
                 raise
 
 
@@ -274,7 +299,7 @@ def done_message(job: Job) -> str:
     text = f"Готово. Суд: {court_name(job.court)}. Найдено записей: {job.rows}."
     if job.rows == 0 and job.date_to > date.today():
         text += " Часть периода в будущем, расписание могло быть еще не опубликовано."
-    return text + " Отправляю файлы."
+    return text
 
 
 def worker() -> None:
@@ -298,12 +323,11 @@ def worker() -> None:
             if job.court:
                 cmd += ["--court", job.court]
             result = subprocess.run(cmd, text=True, capture_output=True, timeout=EXPORT_TIMEOUT_SECONDS)
-            if result.returncode:
+            if result.returncode not in (0, 2):
                 raise RuntimeError((result.stderr or result.stdout).strip())
             match = re.search(r"rows=(\d+)", result.stdout)
             job.rows = int(match.group(1)) if match else rows_count(job.outdir / "report.csv")
             job.status = "done"
-            show_menu(job.target, done_message(job), [[("Новая выгрузка", "period")], [("Главное меню", "main")]])
             for name, caption in (
                 ("report.xlsx", "Excel-отчет"),
                 ("report.pdf", "PDF-версия"),
@@ -312,23 +336,32 @@ def worker() -> None:
             ):
                 path = job.outdir / name
                 if path.exists():
-                    upload_and_send_file(job.target, path, caption)
+                    try:
+                        upload_and_send_file(job.target, path, caption)
+                    except Exception as exc:
+                        print(f"file upload error {path}: {exc}", file=sys.stderr)
             log = job.outdir / "run_log.csv"
             if log.exists() and log.stat().st_size > 64:
-                upload_and_send_file(job.target, log, "Лог выполнения")
-            show_menu(job.target, "Можно запускать новую выгрузку.", main_buttons())
+                try:
+                    upload_and_send_file(job.target, log, "Лог выполнения")
+                except Exception as exc:
+                    print(f"log upload error {log}: {exc}", file=sys.stderr)
+            show_menu(job.target, f"{done_message(job)} Можно запускать новую выгрузку.", main_buttons())
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)
             show_menu(job.target, f"Выгрузка не завершилась: {job.error[:1000]}", [[("Статус выгрузки", "status")], [("Главное меню", "main")]])
             log = job.outdir / "run_log.csv"
             if log.exists():
-                upload_and_send_file(job.target, log, "Лог выполнения")
+                try:
+                    upload_and_send_file(job.target, log, "Лог выполнения")
+                except Exception as log_exc:
+                    print(f"log upload error {log}: {log_exc}", file=sys.stderr)
         finally:
             job_queue.task_done()
 
 
-def extract_event(update: dict) -> tuple[dict, str, str, str]:
+def extract_event(update: dict) -> tuple[dict, str, str, str, str]:
     event = update.get("message_callback") or {}
     callback = update.get("callback") or event.get("callback") or event
     message = update.get("message") or event.get("message") or update.get("message_created", {}).get("message") or {}
@@ -336,6 +369,15 @@ def extract_event(update: dict) -> tuple[dict, str, str, str]:
     text = body.get("text") or message.get("text") or ("/start" if update.get("update_type") == "bot_started" else "")
     payload = callback.get("payload") or ""
     callback_id = callback.get("callback_id") or ""
+    source_message_id = (
+        body.get("mid")
+        or body.get("message_id")
+        or message.get("mid")
+        or message.get("message_id")
+        or callback.get("message_id")
+        or update.get("message_id")
+        or ""
+    )
     chat = message.get("chat") or message.get("recipient") or callback.get("chat") or {}
     user = callback.get("user") or update.get("user") or message.get("sender") or message.get("user") or {}
     target = {}
@@ -345,18 +387,38 @@ def extract_event(update: dict) -> tuple[dict, str, str, str]:
         target["chat_id"] = chat_id
     if user_id:
         target["user_id"] = user_id
-    return target, text.strip(), payload.strip(), callback_id
+    return target, text.strip(), payload.strip(), callback_id, str(source_message_id).strip()
 
 
-def handle(target: dict, text: str, payload: str = "", callback_id: str = "") -> None:
+def handle(target: dict, text: str, payload: str = "", callback_id: str = "", source_message_id: str = "") -> None:
     if not target.get("user_id") and not target.get("chat_id"):
         return
     key = session_key(target)
     sess = sessions.setdefault(key, Session())
     action = payload or text
+    acked = False
+    if callback_id:
+        now = time.time()
+        for old_id, seen_at in list(processed_callbacks.items()):
+            if now - seen_at > CALLBACK_TTL_SECONDS:
+                processed_callbacks.pop(old_id, None)
+        if callback_id in processed_callbacks:
+            safe_ack_callback(callback_id)
+            return
+        processed_callbacks[callback_id] = now
+    if callback_id and source_message_id and not sess.menu_message_id:
+        sess.menu_message_id = source_message_id
+    if callback_id and source_message_id and sess.menu_message_id and source_message_id != sess.menu_message_id:
+        safe_ack_callback(callback_id)
+        return
+    if callback_id:
+        safe_ack_callback(callback_id)
+        acked = True
 
     if action in {"/start", "start", "Старт", "main"}:
         sess.step = ""
+        if not callback_id:
+            sess.menu_message_id = None
         show_menu(target, "Бот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()
@@ -407,7 +469,9 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "") ->
             sess.step = "confirm"
             show_confirm(target, sess)
     elif action == "run_confirm":
-        if not sess.date_from or not sess.date_to:
+        if sess.step == "running":
+            show_menu(target, "Выгрузка уже выполняется.", [[("📌 Статус выгрузки", "status")], [("🏠 Главное меню", "main")]])
+        elif not sess.date_from or not sess.date_to:
             sess.step = "period"
             show_menu(target, "Сначала выберите период выгрузки.", period_buttons())
         else:
@@ -438,10 +502,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "") ->
         show_menu(target, "Выберите суд.", court_buttons("court"))
     else:
         show_menu(target, "Выберите действие.", main_buttons())
-    try:
-        ack_callback(callback_id)
-    except Exception as exc:
-        print(f"callback answer error: {exc}", file=sys.stderr)
+    if callback_id and not acked:
+        safe_ack_callback(callback_id)
 
 
 def poll() -> None:
@@ -450,7 +512,12 @@ def poll() -> None:
         params = {"limit": 20, "timeout": 30, "types": "bot_started,message_created,message_callback"}
         if marker is not None:
             params["marker"] = marker
-        data = request("GET", "/updates", params)
+        try:
+            data = request("GET", "/updates", params)
+        except Exception as exc:
+            print(f"poll error: {exc}", file=sys.stderr)
+            time.sleep(5)
+            continue
         marker = data.get("marker", marker)
         for update in data.get("updates") or []:
             try:

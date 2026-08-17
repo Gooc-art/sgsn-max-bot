@@ -2,6 +2,7 @@ import datetime as dt
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 import sud_export as s
 
@@ -63,6 +64,28 @@ class SudExportTest(unittest.TestCase):
                 workbook = z.read("xl/workbook.xml").decode()
 
         self.assertIn("СГСН участвует", workbook)
+
+    def test_write_pdf_falls_back_when_libreoffice_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = s.Path(tmp) / "report.pdf"
+            html = s.Path(tmp) / "report.html"
+            html.write_text("<table></table>", encoding="utf-8")
+            calls = []
+
+            def fake_which(name):
+                return name if name in {"libreoffice", "wkhtmltopdf"} else None
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd[0])
+                if cmd[0] == "libreoffice":
+                    raise s.subprocess.CalledProcessError(1, cmd)
+                out.write_bytes(b"%PDF")
+
+            with mock.patch.object(s.shutil, "which", side_effect=fake_which):
+                with mock.patch.object(s.subprocess, "run", side_effect=fake_run):
+                    s.write_pdf(out, [s.HEADERS], html)
+
+        self.assertEqual(calls, ["libreoffice", "wkhtmltopdf"])
 
 
 if __name__ == "__main__":

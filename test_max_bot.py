@@ -1,4 +1,5 @@
 import datetime as dt
+import tempfile
 import unittest
 from unittest import mock
 
@@ -6,6 +7,9 @@ import max_bot as b
 
 
 class MaxBotTest(unittest.TestCase):
+    def setUp(self):
+        b.processed_callbacks.clear()
+
     def test_last_full_week(self):
         self.assertEqual(b.last_full_week(dt.date(2026, 7, 29)), (dt.date(2026, 7, 20), dt.date(2026, 7, 26)))
 
@@ -24,8 +28,81 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(b.message_id({"message": {"body": {"mid": "m1"}}}), "m1")
         self.assertEqual(b.message_id({"body": {"mid": "m2"}}), "m2")
 
+    def test_show_menu_falls_back_when_edit_is_rejected(self):
+        b.sessions.clear()
+        b.sessions["42"] = b.Session(menu_message_id="old")
+        calls = []
+
+        def fake_request(method, path, params=None, body=None):
+            calls.append((method, path, params))
+            if method == "PUT":
+                return {"success": False, "message": "error.edit.wrong.author"}
+            return {"message": {"body": {"mid": "new"}}}
+
+        with mock.patch.object(b, "request", side_effect=fake_request):
+            with mock.patch.object(b.time, "sleep"):
+                b.show_menu({"user_id": 42}, "Меню", b.main_buttons())
+
+        self.assertEqual(calls[0], ("PUT", "/messages", {"message_id": "old"}))
+        self.assertEqual(calls[1][0:2], ("POST", "/messages"))
+        self.assertEqual(b.sessions["42"].menu_message_id, "new")
+
+    def test_full_menu_flow_reuses_menu_message(self):
+        b.sessions.clear()
+        target = {"user_id": 42}
+        calls = []
+
+        def fake_request(method, path, params=None, body=None):
+            calls.append((method, path, params))
+            if method == "POST":
+                return {"message": {"body": {"mid": "menu-1"}}}
+            return {"success": True}
+
+        def fake_start_job(_target, start, end, court):
+            return b.Job("j1", _target, start, end, court, b.Path("out"))
+
+        with mock.patch.object(b, "request", side_effect=fake_request):
+            with mock.patch.object(b, "ack_callback"):
+                with mock.patch.object(b.time, "sleep"):
+                    with mock.patch.object(b, "start_job", side_effect=fake_start_job):
+                        for i, payload in enumerate(("start", "period", "period_current", "court:all", "run_confirm")):
+                            b.handle(target, "", payload, f"cb{i}")
+
+        self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT"])
+        self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
+        self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_current_callback_edits_menu_without_deleting_it(self):
+        b.sessions.clear()
+        b.sessions["42"] = b.Session(menu_message_id="menu-1")
+        calls = []
+
+        def fake_request(method, path, params=None, body=None):
+            calls.append((method, path, params))
+            return {"success": True}
+
+        with mock.patch.object(b, "request", side_effect=fake_request):
+            with mock.patch.object(b, "ack_callback"):
+                with mock.patch.object(b.time, "sleep"):
+                    b.handle({"user_id": 42}, "", "period", "cb1", "menu-1")
+
+        self.assertEqual(calls, [("PUT", "/messages", {"message_id": "menu-1"})])
+        self.assertEqual(b.sessions["42"].menu_message_id, "menu-1")
+
+    def test_stale_callback_does_not_change_current_menu(self):
+        b.sessions.clear()
+        b.sessions["42"] = b.Session(menu_message_id="new-menu", step="confirm")
+
+        with mock.patch.object(b, "request") as req:
+            with mock.patch.object(b, "ack_callback") as ack:
+                b.handle({"user_id": 42}, "", "period", "cb1", "old-menu")
+
+        req.assert_not_called()
+        ack.assert_called_once_with("cb1")
+        self.assertEqual(b.sessions["42"].step, "confirm")
+
     def test_extract_callback_target_from_recipient(self):
-        target, text, payload, callback_id = b.extract_event(
+        target, text, payload, callback_id, _source_message_id = b.extract_event(
             {
                 "update_type": "message_callback",
                 "callback": {"callback_id": "cb1", "payload": "week", "user": {"user_id": 42}},
@@ -39,7 +116,7 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(callback_id, "cb1")
 
     def test_extract_nested_message_callback(self):
-        target, text, payload, callback_id = b.extract_event(
+        target, text, payload, callback_id, _source_message_id = b.extract_event(
             {
                 "update_type": "message_callback",
                 "message_callback": {
@@ -55,7 +132,7 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(callback_id, "cb1")
 
     def test_extract_callback_prefers_clicking_user_over_bot_sender(self):
-        target, text, payload, callback_id = b.extract_event(
+        target, text, payload, callback_id, _source_message_id = b.extract_event(
             {
                 "update_type": "message_callback",
                 "callback": {"callback_id": "cb1", "payload": "week", "user": {"user_id": 42}},
@@ -73,7 +150,7 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(callback_id, "cb1")
 
     def test_extract_bot_started_as_start(self):
-        target, text, payload, callback_id = b.extract_event(
+        target, text, payload, callback_id, _source_message_id = b.extract_event(
             {"update_type": "bot_started", "chat_id": 7, "user": {"user_id": 42}}
         )
 
@@ -92,14 +169,26 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(b.sessions["42"].step, "month_court")
         self.assertIn("Выберите суд", shown[-1])
 
-    def test_callback_ack_happens_after_action(self):
+    def test_callback_ack_happens_before_action(self):
         b.sessions.clear()
         calls = []
         with mock.patch.object(b, "show_menu", side_effect=lambda *args: calls.append("show")):
             with mock.patch.object(b, "ack_callback", side_effect=lambda callback_id: calls.append("ack")):
                 b.handle({"user_id": 42}, "", "month", "cb1")
 
-        self.assertEqual(calls, ["show", "ack"])
+        self.assertEqual(calls, ["ack", "show"])
+
+    def test_duplicate_callback_id_is_ignored(self):
+        b.sessions.clear()
+        shown = []
+
+        with mock.patch.object(b, "show_menu", side_effect=lambda _target, text, _buttons: shown.append(text)):
+            with mock.patch.object(b, "ack_callback"):
+                b.handle({"user_id": 42}, "", "month", "cb1")
+                b.handle({"user_id": 42}, "", "period", "cb1")
+
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(b.sessions["42"].step, "month_court")
 
     def test_new_period_clears_previous_court(self):
         b.sessions.clear()
@@ -116,6 +205,27 @@ class MaxBotTest(unittest.TestCase):
             b.answer_callback("cb1", "OK")
 
         req.assert_called_once_with("POST", "/answers", {"callback_id": "cb1"}, {"notification": "OK"})
+
+    def test_upload_waits_longer_for_attachment_processing(self):
+        calls = []
+
+        def fake_request(method, path, params=None, body=None):
+            calls.append((method, path, params))
+            if path == "/uploads":
+                return {"url": "https://upload.test"}
+            if len([call for call in calls if call[1] == "/messages"]) < 5:
+                raise RuntimeError("attachment.not.ready")
+            return {"message": {"body": {"mid": "file-1"}}}
+
+        with tempfile.NamedTemporaryFile() as tmp:
+            tmp.write(b"report")
+            tmp.flush()
+            with mock.patch.object(b, "request", side_effect=fake_request):
+                with mock.patch.object(b, "multipart_upload", return_value={"token": "file"}):
+                    with mock.patch.object(b.time, "sleep") as sleep:
+                        b.upload_and_send_file({"user_id": 42}, b.Path(tmp.name), "Excel")
+
+        self.assertEqual([call.args[0] for call in sleep.call_args_list[:5]], [1, 2, 4, 8, 16])
 
     def test_all_button_payloads_route_to_non_fallback(self):
         b.sessions.clear()
@@ -135,9 +245,9 @@ class MaxBotTest(unittest.TestCase):
         with mock.patch.object(b, "show_menu", side_effect=show_menu):
             with mock.patch.object(b, "ack_callback"):
                 with mock.patch.object(b, "start_job", side_effect=lambda *args: b.Job("j1", target, args[1], args[2], args[3], b.Path("out"))):
-                    for payload in sorted(payloads):
+                    for i, payload in enumerate(sorted(payloads)):
                         shown.clear()
-                        b.handle(target, "", payload, "cb1")
+                        b.handle(target, "", payload, f"cb{i}")
                         self.assertTrue(shown, payload)
                         self.assertNotEqual(shown[-1], "Выберите действие.", payload)
 
@@ -177,6 +287,23 @@ class MaxBotTest(unittest.TestCase):
         start_job.assert_not_called()
         self.assertEqual(b.sessions["42"].step, "period")
         self.assertEqual(shown[-1], "Сначала выберите период выгрузки.")
+
+    def test_run_confirm_does_not_start_second_job_while_running(self):
+        b.sessions.clear()
+        b.sessions["42"] = b.Session(
+            step="running",
+            date_from=dt.date(2026, 7, 20),
+            date_to=dt.date(2026, 7, 26),
+        )
+        shown = []
+
+        with mock.patch.object(b, "show_menu", side_effect=lambda _target, text, _buttons: shown.append(text)):
+            with mock.patch.object(b, "ack_callback"):
+                with mock.patch.object(b, "start_job") as start_job:
+                    b.handle({"user_id": 42}, "", "run_confirm", "cb1")
+
+        start_job.assert_not_called()
+        self.assertEqual(shown[-1], "Выгрузка уже выполняется.")
 
     def test_start_job_allows_45_days(self):
         b.sessions.clear()
@@ -256,6 +383,157 @@ class MaxBotTest(unittest.TestCase):
             b.HTTP_TIMEOUT_SECONDS = old_http_timeout
 
         self.assertIn("25", run.call_args.args[0])
+
+    def test_worker_sends_empty_report_when_export_has_only_log_errors(self):
+        class Queue:
+            def __init__(self, job):
+                self.job = job
+
+            def get(self):
+                if self.job:
+                    job, self.job = self.job, None
+                    return job
+                raise KeyboardInterrupt
+
+            def task_done(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = b.Path(tmp)
+            for name in ("report.xlsx", "report.pdf", "report.html", "report.csv"):
+                (outdir / name).write_text("report", encoding="utf-8")
+            (outdir / "run_log.csv").write_text("Суд,Дата,URL,Ошибка,Детали\n" + "x" * 80, encoding="utf-8")
+            job = b.Job("j1", {"user_id": 42}, dt.date(2026, 8, 14), dt.date(2026, 8, 21), None, outdir)
+            uploads = []
+
+            with mock.patch.object(b, "job_queue", Queue(job)):
+                with mock.patch.object(b, "show_menu"):
+                    with mock.patch.object(b, "upload_and_send_file", side_effect=lambda _target, path, caption: uploads.append((path.name, caption))):
+                        with mock.patch.object(b.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="rows=0\n", stderr="")):
+                            with self.assertRaises(KeyboardInterrupt):
+                                b.worker()
+
+        self.assertEqual(job.status, "done")
+        self.assertEqual(job.error, "")
+        self.assertIn(("report.xlsx", "Excel-отчет"), uploads)
+        self.assertIn(("run_log.csv", "Лог выполнения"), uploads)
+
+    def test_worker_reuses_final_menu_after_completion(self):
+        class Queue:
+            def __init__(self, job):
+                self.job = job
+
+            def get(self):
+                if self.job:
+                    job, self.job = self.job, None
+                    return job
+                raise KeyboardInterrupt
+
+            def task_done(self):
+                pass
+
+        b.sessions.clear()
+        b.sessions["42"] = b.Session(menu_message_id="old")
+        job = b.Job("j1", {"user_id": 42}, dt.date(2026, 1, 1), dt.date(2026, 1, 1), None, b.Path("/tmp/no-files"))
+        calls = []
+
+        def fake_request(method, path, params=None, body=None):
+            calls.append((method, path, params))
+            return {"success": True, "message": {"body": {"mid": "new"}}}
+
+        with mock.patch.object(b, "job_queue", Queue(job)):
+            with mock.patch.object(b, "request", side_effect=fake_request):
+                with mock.patch.object(b.time, "sleep"):
+                    with mock.patch.object(b.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="rows=0\n", stderr="")):
+                        with self.assertRaises(KeyboardInterrupt):
+                            b.worker()
+
+        self.assertEqual(calls[0][0], "PUT")
+        self.assertEqual(calls[-1], ("PUT", "/messages", {"message_id": "old"}))
+
+    def test_worker_continues_after_one_file_upload_fails(self):
+        class Queue:
+            def __init__(self, job):
+                self.job = job
+
+            def get(self):
+                if self.job:
+                    job, self.job = self.job, None
+                    return job
+                raise KeyboardInterrupt
+
+            def task_done(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = b.Path(tmp)
+            for name in ("report.xlsx", "report.pdf", "report.csv"):
+                (outdir / name).write_text("report", encoding="utf-8")
+            job = b.Job("j1", {"user_id": 42}, dt.date(2026, 1, 1), dt.date(2026, 1, 1), None, outdir)
+            uploads = []
+
+            def fake_upload(_target, path, _caption):
+                uploads.append(path.name)
+                if path.name == "report.xlsx":
+                    raise RuntimeError("upload failed")
+
+            with mock.patch.object(b, "job_queue", Queue(job)):
+                with mock.patch.object(b, "show_menu"):
+                    with mock.patch.object(b, "upload_and_send_file", side_effect=fake_upload):
+                        with mock.patch.object(b.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="rows=1\n", stderr="")):
+                            with self.assertRaises(KeyboardInterrupt):
+                                b.worker()
+
+        self.assertEqual(job.status, "done")
+        self.assertEqual(uploads, ["report.xlsx", "report.pdf", "report.csv"])
+
+    def test_worker_posts_error_menu_even_when_log_upload_fails(self):
+        class Queue:
+            def __init__(self, job):
+                self.job = job
+
+            def get(self):
+                if self.job:
+                    job, self.job = self.job, None
+                    return job
+                raise KeyboardInterrupt
+
+            def task_done(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = b.Path(tmp)
+            (outdir / "run_log.csv").write_text("log", encoding="utf-8")
+            b.sessions.clear()
+            b.sessions["42"] = b.Session(menu_message_id="old")
+            job = b.Job("j1", {"user_id": 42}, dt.date(2026, 1, 1), dt.date(2026, 1, 1), None, outdir)
+            calls = []
+
+            with mock.patch.object(b, "job_queue", Queue(job)):
+                with mock.patch.object(b, "show_menu", side_effect=lambda _target, text, _buttons: calls.append(text)):
+                    with mock.patch.object(b, "upload_and_send_file", side_effect=RuntimeError("log upload failed")):
+                        with mock.patch.object(b.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="boom")):
+                            with self.assertRaises(KeyboardInterrupt):
+                                b.worker()
+
+        self.assertIn("Выгрузка не завершилась: boom", calls[0])
+
+    def test_poll_survives_update_request_error(self):
+        calls = []
+
+        def fake_request(_method, _path, params):
+            calls.append(params)
+            if len(calls) == 1:
+                raise RuntimeError("temporary")
+            raise KeyboardInterrupt
+
+        with mock.patch.object(b, "request", side_effect=fake_request):
+            with mock.patch.object(b.time, "sleep") as sleep:
+                with self.assertRaises(KeyboardInterrupt):
+                    b.poll()
+
+        sleep.assert_called_once_with(5)
+        self.assertEqual(len(calls), 2)
 
     def test_save_weekly_chat_writes_chat_id(self):
         with mock.patch.object(b, "WEEKLY_CHAT_ID_FILE", b.Path("/tmp/sud-weekly-chat-test")):

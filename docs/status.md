@@ -108,6 +108,34 @@ systemctl --user restart sgsn-max-bot.service
 systemctl --user status sgsn-max-bot.service --no-pager
 ```
 
+## Локальная установка на машине Gooc
+
+На этой машине также есть установленная рабочая копия бота:
+
+- код: `/home/Gooc/sud-app`
+- user-service: `sud-max-bot.service`
+- env: `/home/Gooc/.config/sud/max-bot.env`
+- CA bundle для MAX API: `/home/Gooc/.config/sud/ca-bundle.crt`
+- API: `https://platform-api2.max.ru`
+- бот: `sudsgsn_bot` / `Судебные дела СГСН ЯНАО`
+
+Проверка:
+
+```bash
+systemctl --user status sud-max-bot.service --no-pager
+python3 -m unittest test_max_bot.py
+```
+
+На 2026-08-17 в prod выкачены фиксы стабильности MAX-меню и доставки файлов:
+
+- prod-код: `/home/Gooc/sud-app`
+- сервис: `sud-max-bot.service`, состояние после рестарта: `active`
+- `max_bot.py` в prod совпадает с репозиторием
+- проверки перед деплоем: `44` unittest OK, syntax OK
+- backup prod-файлов: `/tmp/sud-app-backup-20260817`
+
+Токен хранится только в env-файле, в репозиторий его не записывать.
+
 ## GitHub Actions
 
 - `.github/workflows/deploy.yml` — автодеплой при push в `main`.
@@ -129,7 +157,7 @@ python3 -m unittest -q
 Последняя проверка перед деплоем:
 
 - compile: OK
-- tests: OK, `30`
+- tests: OK, `44`
 - deploy: OK
 
 ## Что не сделано
