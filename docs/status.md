@@ -7,7 +7,8 @@
 - Правильный репозиторий: `Gooc-art/sgsn-max-bot`.
 - Локальный checkout для работы Codex: `/srv/projects/sud_sgsn`.
 - Назначение: сбор судебных заседаний всех судов ЯНАО и поиск участия СГСН.
-- Не путать с `/home/Gooc/skud`, `/srv/projects/sud`, `/srv/projects/sgsn`.
+- Не путать с `/home/Gooc/skud`, `/srv/projects/sud`, `/srv/projects/sgsn`, `/home/Gooc/sud-app`, `/opt/godmod`.
+- Для этого проекта не читать, не менять и не перезапускать `godmod-max-bot.service` или `sud-max-bot.service`.
 
 ## Версия в проде
 
@@ -107,32 +108,6 @@ python3 sud_export.py \
 systemctl --user restart sgsn-max-bot.service
 systemctl --user status sgsn-max-bot.service --no-pager
 ```
-
-## Локальная установка на машине Gooc
-
-На этой машине также есть установленная рабочая копия бота:
-
-- код: `/home/Gooc/sud-app`
-- user-service: `sud-max-bot.service`
-- env: `/home/Gooc/.config/sud/max-bot.env`
-- CA bundle для MAX API: `/home/Gooc/.config/sud/ca-bundle.crt`
-- API: `https://platform-api2.max.ru`
-- бот: `sudsgsn_bot` / `Судебные дела СГСН ЯНАО`
-
-Проверка:
-
-```bash
-systemctl --user status sud-max-bot.service --no-pager
-python3 -m unittest test_max_bot.py
-```
-
-На 2026-08-17 в prod выкачены фиксы стабильности MAX-меню и доставки файлов:
-
-- prod-код: `/home/Gooc/sud-app`
-- сервис: `sud-max-bot.service`, состояние после рестарта: `active`
-- `max_bot.py` в prod совпадает с репозиторием
-- проверки перед деплоем: `44` unittest OK, syntax OK
-- backup prod-файлов: `/tmp/sud-app-backup-20260817`
 
 Токен хранится только в env-файле, в репозиторий его не записывать.
 

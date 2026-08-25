@@ -28,6 +28,40 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(b.message_id({"message": {"body": {"mid": "m1"}}}), "m1")
         self.assertEqual(b.message_id({"body": {"mid": "m2"}}), "m2")
 
+    def test_request_uses_configured_http_timeout(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+            def read(self):
+                return b"{}"
+
+        old_token = b.TOKEN
+        old_timeout = b.HTTP_TIMEOUT_SECONDS
+        b.TOKEN = "token"
+        b.HTTP_TIMEOUT_SECONDS = 7
+        try:
+            with mock.patch.object(b.urllib.request, "urlopen", return_value=Response()) as urlopen:
+                b.request("GET", "/me")
+        finally:
+            b.TOKEN = old_token
+            b.HTTP_TIMEOUT_SECONDS = old_timeout
+
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 7)
+
+    def test_poll_uses_long_poll_timeout_plus_margin(self):
+        def fake_request(_method, _path, params, **kwargs):
+            self.assertEqual(params["timeout"], 30)
+            self.assertEqual(kwargs["timeout"], 35)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(b, "request", side_effect=fake_request):
+            with self.assertRaises(KeyboardInterrupt):
+                b.poll()
+
     def test_show_menu_falls_back_when_edit_is_rejected(self):
         b.sessions.clear()
         b.sessions["42"] = b.Session(menu_message_id="old")
@@ -254,7 +288,7 @@ class MaxBotTest(unittest.TestCase):
     def test_poll_subscribes_to_start_and_buttons(self):
         calls = []
 
-        def fake_request(_method, _path, params):
+        def fake_request(_method, _path, params, **_kwargs):
             calls.append(params)
             raise KeyboardInterrupt
 
@@ -451,6 +485,38 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(calls[0][0], "PUT")
         self.assertEqual(calls[-1], ("PUT", "/messages", {"message_id": "old"}))
 
+    def test_worker_continues_when_final_menu_fails(self):
+        class Queue:
+            def __init__(self, jobs):
+                self.jobs = list(jobs)
+
+            def get(self):
+                if self.jobs:
+                    return self.jobs.pop(0)
+                raise KeyboardInterrupt
+
+            def task_done(self):
+                pass
+
+        first = b.Job("j1", {"user_id": 42}, dt.date(2026, 1, 1), dt.date(2026, 1, 1), None, b.Path("/tmp/no-files"))
+        second = b.Job("j2", {"user_id": 42}, dt.date(2026, 1, 2), dt.date(2026, 1, 2), None, b.Path("/tmp/no-files"))
+        calls = []
+
+        def fake_show_menu(*_args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("MAX unavailable")
+
+        with mock.patch.object(b, "job_queue", Queue([first, second])):
+            with mock.patch.object(b, "show_menu", side_effect=fake_show_menu):
+                with mock.patch.object(b.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="rows=0\n", stderr="")):
+                    with self.assertRaises(KeyboardInterrupt):
+                        b.worker()
+
+        self.assertEqual(first.status, "done")
+        self.assertEqual(second.status, "done")
+        self.assertEqual(len(calls), 2)
+
     def test_worker_continues_after_one_file_upload_fails(self):
         class Queue:
             def __init__(self, job):
@@ -521,7 +587,7 @@ class MaxBotTest(unittest.TestCase):
     def test_poll_survives_update_request_error(self):
         calls = []
 
-        def fake_request(_method, _path, params):
+        def fake_request(_method, _path, params, **_kwargs):
             calls.append(params)
             if len(calls) == 1:
                 raise RuntimeError("temporary")
@@ -535,15 +601,28 @@ class MaxBotTest(unittest.TestCase):
         sleep.assert_called_once_with(5)
         self.assertEqual(len(calls), 2)
 
+    def test_main_starts_configured_worker_count(self):
+        old_count = b.WORKER_COUNT
+        b.WORKER_COUNT = 3
+        try:
+            with mock.patch.object(b.threading, "Thread") as thread_cls:
+                with mock.patch.object(b, "poll", side_effect=KeyboardInterrupt):
+                    with mock.patch.object(b.sys, "argv", ["max_bot.py", "--poll"]):
+                        with self.assertRaises(KeyboardInterrupt):
+                            b.main()
+        finally:
+            b.WORKER_COUNT = old_count
+
+        self.assertEqual(thread_cls.call_count, 3)
+
     def test_save_weekly_chat_writes_chat_id(self):
-        with mock.patch.object(b, "WEEKLY_CHAT_ID_FILE", b.Path("/tmp/sud-weekly-chat-test")):
-            try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = b.Path(tmp) / "weekly-chat-id"
+            with mock.patch.object(b, "WEEKLY_CHAT_ID_FILE", path):
                 self.assertTrue(b.save_weekly_chat({"chat_id": 777, "user_id": 42}))
-                self.assertEqual(b.Path("/tmp/sud-weekly-chat-test").read_text(encoding="utf-8"), "chat:777")
+                self.assertEqual(path.read_text(encoding="utf-8"), "chat:777")
                 self.assertTrue(b.save_weekly_chat({"user_id": 42}))
-                self.assertEqual(b.Path("/tmp/sud-weekly-chat-test").read_text(encoding="utf-8"), "user:42")
-            finally:
-                b.Path("/tmp/sud-weekly-chat-test").unlink(missing_ok=True)
+                self.assertEqual(path.read_text(encoding="utf-8"), "user:42")
 
 
 if __name__ == "__main__":

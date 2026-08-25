@@ -27,6 +27,8 @@ TOKEN = os.environ.get("MAX_TOKEN", "")
 MAX_DAYS = int(os.environ.get("SGSN_MAX_DAYS", os.environ.get("SUD_MAX_DAYS", "45")))
 EXPORT_TIMEOUT_SECONDS = int(os.environ.get("SGSN_EXPORT_TIMEOUT_SECONDS", os.environ.get("SUD_EXPORT_TIMEOUT_SECONDS", str(4 * 60 * 60))))
 HTTP_TIMEOUT_SECONDS = int(os.environ.get("SGSN_HTTP_TIMEOUT_SECONDS", os.environ.get("SUD_HTTP_TIMEOUT_SECONDS", "20")))
+UPLOAD_TIMEOUT_SECONDS = int(os.environ.get("SGSN_UPLOAD_TIMEOUT_SECONDS", os.environ.get("SUD_UPLOAD_TIMEOUT_SECONDS", "120")))
+WORKER_COUNT = int(os.environ.get("SGSN_WORKER_COUNT", os.environ.get("SUD_WORKER_COUNT", "2")))
 WEEKLY_CHAT_ID_FILE = Path(os.environ.get("SGSN_WEEKLY_CHAT_ID_FILE", "~/.config/sgsn-max-bot/weekly-chat-id")).expanduser()
 
 
@@ -63,7 +65,7 @@ processed_callbacks: dict[str, float] = {}
 CALLBACK_TTL_SECONDS = 5 * 60
 
 
-def request(method: str, path: str, params: dict | None = None, body: dict | None = None) -> dict:
+def request(method: str, path: str, params: dict | None = None, body: dict | None = None, timeout: int | None = None) -> dict:
     if not TOKEN:
         raise RuntimeError("MAX_TOKEN is not set")
     url = API_BASE + path
@@ -74,7 +76,7 @@ def request(method: str, path: str, params: dict | None = None, body: dict | Non
     if body is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=95) as resp:
+    with urllib.request.urlopen(req, timeout=timeout or HTTP_TIMEOUT_SECONDS) as resp:
         raw = resp.read()
     return json.loads(raw.decode() or "{}")
 
@@ -95,7 +97,7 @@ def multipart_upload(url: str, path: Path) -> dict:
         method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-Length": str(len(data))},
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read().decode() or "{}")
 
 
@@ -157,6 +159,13 @@ def show_menu(target: dict, text: str, buttons: list[list[tuple[str, str]]]) -> 
                     return
                 sess.menu_message_id = None
         sess.menu_message_id = message_id(send_text(target, text, buttons))
+
+
+def safe_show_menu(target: dict, text: str, buttons: list[list[tuple[str, str]]]) -> None:
+    try:
+        show_menu(target, text, buttons)
+    except Exception as exc:
+        print(f"menu send error: {exc}", file=sys.stderr)
 
 
 def answer_callback(callback_id: str, text: str = "") -> None:
@@ -346,11 +355,11 @@ def worker() -> None:
                     upload_and_send_file(job.target, log, "Лог выполнения")
                 except Exception as exc:
                     print(f"log upload error {log}: {exc}", file=sys.stderr)
-            show_menu(job.target, f"{done_message(job)} Можно запускать новую выгрузку.", main_buttons())
+            safe_show_menu(job.target, f"{done_message(job)} Можно запускать новую выгрузку.", main_buttons())
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)
-            show_menu(job.target, f"Выгрузка не завершилась: {job.error[:1000]}", [[("Статус выгрузки", "status")], [("Главное меню", "main")]])
+            safe_show_menu(job.target, f"Выгрузка не завершилась: {job.error[:1000]}", [[("Статус выгрузки", "status")], [("Главное меню", "main")]])
             log = job.outdir / "run_log.csv"
             if log.exists():
                 try:
@@ -513,7 +522,7 @@ def poll() -> None:
         if marker is not None:
             params["marker"] = marker
         try:
-            data = request("GET", "/updates", params)
+            data = request("GET", "/updates", params, timeout=params["timeout"] + 5)
         except Exception as exc:
             print(f"poll error: {exc}", file=sys.stderr)
             time.sleep(5)
@@ -532,7 +541,8 @@ def main() -> int:
     args = parser.parse_args()
     if not args.poll:
         parser.error("use --poll")
-    threading.Thread(target=worker, daemon=True).start()
+    for _ in range(max(1, WORKER_COUNT)):
+        threading.Thread(target=worker, daemon=True).start()
     poll()
     return 0
 
