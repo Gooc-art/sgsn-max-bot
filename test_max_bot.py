@@ -9,6 +9,8 @@ import max_bot as b
 class MaxBotTest(unittest.TestCase):
     def setUp(self):
         b.processed_callbacks.clear()
+        b.ACCESS_ADMIN_USER_IDS = {"42", "23325864"}
+        b.sessions.clear()
 
     def test_last_full_week(self):
         self.assertEqual(b.last_full_week(dt.date(2026, 7, 29)), (dt.date(2026, 7, 20), dt.date(2026, 7, 26)))
@@ -27,6 +29,71 @@ class MaxBotTest(unittest.TestCase):
     def test_message_id_shapes(self):
         self.assertEqual(b.message_id({"message": {"body": {"mid": "m1"}}}), "m1")
         self.assertEqual(b.message_id({"body": {"mid": "m2"}}), "m2")
+
+    def test_default_access_admin_is_configured(self):
+        self.assertIn("23325864", {b.normalize_user_id(item) for item in b.ACCESS_ADMIN_USER_IDS})
+
+    def test_unauthorized_start_requests_contact(self):
+        b.ACCESS_ADMIN_USER_IDS = {"23325864"}
+        calls = []
+
+        def fake_request(method, path, params=None, body=None, **_kwargs):
+            calls.append((method, path, params, body))
+            return {"message": {"body": {"mid": "m1"}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(tmp) / "allowed.json"):
+                with mock.patch.object(b, "request", side_effect=fake_request):
+                    with mock.patch.object(b.time, "sleep"):
+                        b.handle({"user_id": 100}, "/start")
+
+        self.assertEqual(calls[0][1], "/messages")
+        self.assertEqual(calls[0][2], {"user_id": 100})
+        self.assertEqual(calls[0][3]["attachments"][0]["payload"]["buttons"][0][0]["type"], "request_contact")
+
+    def test_contact_request_notifies_admin(self):
+        b.ACCESS_ADMIN_USER_IDS = {"23325864"}
+        sent = []
+        target = {"user_id": 100, "_contact": {"phone": "+79990000000", "first_name": "Ivan"}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(tmp) / "allowed.json"):
+                with mock.patch.object(b, "send_text", side_effect=lambda target, text, buttons=None: sent.append((target, text, buttons)) or {}):
+                    b.handle(target, "")
+
+        self.assertEqual(sent[0][0], {"user_id": "23325864"})
+        self.assertIn("Пользователь: 100", sent[0][1])
+        self.assertEqual(sent[0][2][0][0][1], "access:allow:100")
+        self.assertEqual(sent[0][2][0][1][1], "access:deny:100")
+        self.assertEqual(sent[1][0], target)
+
+    def test_admin_allows_access_and_user_can_start(self):
+        b.ACCESS_ADMIN_USER_IDS = {"23325864"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(tmp) / "allowed.json"):
+                sent = []
+                with mock.patch.object(b, "send_text", side_effect=lambda target, text, buttons=None: sent.append((target, text, buttons)) or {}):
+                    with mock.patch.object(b, "answer_callback"):
+                        b.handle({"user_id": 23325864}, "", "access:allow:100", "cb1")
+
+                self.assertIn("100", b.load_allowed_users())
+                self.assertEqual(sent[0][0], {"user_id": "100"})
+
+                shown = []
+                with mock.patch.object(b, "show_menu", side_effect=lambda _target, text, _buttons: shown.append(text)):
+                    b.handle({"user_id": 100}, "/start")
+
+        self.assertIn("Бот СГСН", shown[0])
+
+    def test_non_admin_cannot_approve_access(self):
+        b.ACCESS_ADMIN_USER_IDS = {"23325864"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(tmp) / "allowed.json"):
+                with mock.patch.object(b, "answer_callback") as answer:
+                    b.handle({"user_id": 999}, "", "access:allow:100", "cb1")
+
+                self.assertNotIn("100", b.load_allowed_users())
+                answer.assert_called_once_with("cb1", "Недостаточно прав")
 
     def test_request_uses_configured_http_timeout(self):
         class Response:
@@ -190,6 +257,26 @@ class MaxBotTest(unittest.TestCase):
 
         self.assertEqual(target, {"chat_id": 7, "user_id": 42})
         self.assertEqual(text, "/start")
+        self.assertEqual(payload, "")
+        self.assertEqual(callback_id, "")
+
+    def test_extract_contact_from_message(self):
+        target, text, payload, callback_id, _source_message_id = b.extract_event(
+            {
+                "update_type": "message_created",
+                "message": {
+                    "sender": {"user_id": 100},
+                    "recipient": {"chat_id": 7},
+                    "contact": {"phone": "+79990000000", "first_name": "Ivan"},
+                    "body": {"text": ""},
+                },
+            }
+        )
+
+        self.assertEqual(target["_contact"]["phone"], "+79990000000")
+        self.assertEqual(target["user_id"], 100)
+        self.assertEqual(target["chat_id"], 7)
+        self.assertEqual(text, "")
         self.assertEqual(payload, "")
         self.assertEqual(callback_id, "")
 

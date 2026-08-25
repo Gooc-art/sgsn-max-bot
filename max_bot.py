@@ -30,6 +30,12 @@ HTTP_TIMEOUT_SECONDS = int(os.environ.get("SGSN_HTTP_TIMEOUT_SECONDS", os.enviro
 UPLOAD_TIMEOUT_SECONDS = int(os.environ.get("SGSN_UPLOAD_TIMEOUT_SECONDS", os.environ.get("SUD_UPLOAD_TIMEOUT_SECONDS", "120")))
 WORKER_COUNT = int(os.environ.get("SGSN_WORKER_COUNT", os.environ.get("SUD_WORKER_COUNT", "2")))
 WEEKLY_CHAT_ID_FILE = Path(os.environ.get("SGSN_WEEKLY_CHAT_ID_FILE", "~/.config/sgsn-max-bot/weekly-chat-id")).expanduser()
+ACCESS_ADMIN_USER_IDS = {
+    item.strip()
+    for item in os.environ.get("SGSN_ACCESS_ADMIN_USER_IDS", os.environ.get("SUD_ADMIN_USER_IDS", "23325864")).split(",")
+    if item.strip()
+}
+ALLOWED_USERS_FILE = Path(os.environ.get("SGSN_ALLOWED_USERS_FILE", "~/.config/sgsn-max-bot/allowed-users.json")).expanduser()
 
 
 @dataclass
@@ -63,6 +69,7 @@ job_queue: queue.Queue[Job] = queue.Queue()
 menu_lock = threading.RLock()
 processed_callbacks: dict[str, float] = {}
 CALLBACK_TTL_SECONDS = 5 * 60
+access_lock = threading.RLock()
 
 
 def request(method: str, path: str, params: dict | None = None, body: dict | None = None, timeout: int | None = None) -> dict:
@@ -116,6 +123,13 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
     }
 
 
+def contact_keyboard() -> dict:
+    return {
+        "type": "inline_keyboard",
+        "payload": {"buttons": [[{"type": "request_contact", "text": "📱 Поделиться контактом"}]]},
+    }
+
+
 def message_id(response: dict) -> str | None:
     return (
         response.get("message_id")
@@ -133,6 +147,15 @@ def send_text(target: dict, text: str, buttons: list[list[tuple[str, str]]] | No
     response = request("POST", "/messages", target_params(target), body)
     time.sleep(0.55)
     return response
+
+
+def send_contact_request(target: dict) -> None:
+    body = {
+        "text": "Доступ закрыт. Нажмите кнопку и поделитесь контактом, заявка уйдет администратору.",
+        "attachments": [contact_keyboard()],
+    }
+    request("POST", "/messages", target_params(target), body)
+    time.sleep(0.55)
 
 
 def menu_edit_is_permanent(exc: Exception) -> bool:
@@ -189,6 +212,98 @@ def safe_ack_callback(callback_id: str) -> None:
         ack_callback(callback_id)
     except Exception as exc:
         print(f"callback answer error: {exc}", file=sys.stderr)
+
+
+def normalize_user_id(user_id: object) -> str:
+    return str(user_id).strip().removeprefix("user:")
+
+
+def load_allowed_users() -> set[str]:
+    with access_lock:
+        try:
+            payload = json.loads(ALLOWED_USERS_FILE.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return set()
+    users = payload.get("users") if isinstance(payload, dict) else payload
+    if not isinstance(users, list):
+        return set()
+    return {normalize_user_id(item) for item in users if normalize_user_id(item)}
+
+
+def save_allowed_users(users: set[str]) -> None:
+    with access_lock:
+        ALLOWED_USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ALLOWED_USERS_FILE.write_text(json.dumps({"users": sorted(users)}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def is_admin(user_id: object) -> bool:
+    return normalize_user_id(user_id) in {normalize_user_id(item) for item in ACCESS_ADMIN_USER_IDS}
+
+
+def is_allowed(target: dict) -> bool:
+    user_id = target.get("user_id")
+    return bool(user_id) and (is_admin(user_id) or normalize_user_id(user_id) in load_allowed_users())
+
+
+def contact_from_target(target: dict) -> dict:
+    contact = target.get("_contact")
+    return contact if isinstance(contact, dict) else {}
+
+
+def contact_label(contact: dict) -> str:
+    parts = [
+        str(contact.get("name") or contact.get("first_name") or "").strip(),
+        str(contact.get("last_name") or "").strip(),
+    ]
+    name = " ".join(part for part in parts if part)
+    phone = str(contact.get("phone") or contact.get("phone_number") or contact.get("phone_num") or "").strip()
+    if name and phone:
+        return f"{name}, {phone}"
+    return name or phone or "контакт без имени/телефона"
+
+
+def access_buttons(user_id: object) -> list[list[tuple[str, str]]]:
+    normalized = normalize_user_id(user_id)
+    return [[("✅ Разрешить", f"access:allow:{normalized}"), ("❌ Запретить", f"access:deny:{normalized}")]]
+
+
+def handle_access_decision(target: dict, action: str, callback_id: str) -> bool:
+    if not action.startswith(("access:allow:", "access:deny:")):
+        return False
+    if not is_admin(target.get("user_id")):
+        if callback_id:
+            answer_callback(callback_id, "Недостаточно прав")
+        return True
+    allowed = action.startswith("access:allow:")
+    user_id = normalize_user_id(action.rsplit(":", 1)[1])
+    users = load_allowed_users()
+    if allowed:
+        users.add(user_id)
+        save_allowed_users(users)
+        send_text({"user_id": user_id}, "Доступ открыт. Нажмите /start.")
+        text = f"Пользователь {user_id} разрешен."
+    else:
+        send_text({"user_id": user_id}, "Доступ отклонен администратором.")
+        text = f"Пользователь {user_id} отклонен."
+    if callback_id:
+        answer_callback(callback_id, text)
+    send_text(target, text)
+    return True
+
+
+def request_access(target: dict) -> None:
+    user_id = normalize_user_id(target.get("user_id"))
+    contact = contact_from_target(target)
+    if not contact:
+        send_contact_request(target)
+        return
+    text = f"Заявка на доступ к SGSN MAX bot.\nПользователь: {user_id}\nКонтакт: {contact_label(contact)}"
+    for admin_id in sorted(ACCESS_ADMIN_USER_IDS):
+        try:
+            send_text({"user_id": normalize_user_id(admin_id)}, text, access_buttons(user_id))
+        except Exception as exc:
+            print(f"access request admin notify error: {exc}", file=sys.stderr)
+    send_text(target, "Контакт получен. Заявка отправлена администратору.")
 
 
 def upload_and_send_file(target: dict, path: Path, caption: str) -> None:
@@ -396,6 +511,15 @@ def extract_event(update: dict) -> tuple[dict, str, str, str, str]:
         target["chat_id"] = chat_id
     if user_id:
         target["user_id"] = user_id
+    contact = message.get("contact") or body.get("contact") or update.get("contact")
+    attachments = body.get("attachments")
+    if not contact and isinstance(attachments, list):
+        for attachment in attachments:
+            if isinstance(attachment, dict) and attachment.get("type") == "contact":
+                contact = attachment.get("payload")
+                break
+    if isinstance(contact, dict):
+        target["_contact"] = contact
     return target, text.strip(), payload.strip(), callback_id, str(source_message_id).strip()
 
 
@@ -415,6 +539,11 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             safe_ack_callback(callback_id)
             return
         processed_callbacks[callback_id] = now
+    if handle_access_decision(target, action, callback_id):
+        return
+    if not is_allowed(target):
+        request_access(target)
+        return
     if callback_id and source_message_id and not sess.menu_message_id:
         sess.menu_message_id = source_message_id
     if callback_id and source_message_id and sess.menu_message_id and source_message_id != sess.menu_message_id:
