@@ -71,19 +71,50 @@ class MaxBotTest(unittest.TestCase):
         b.ACCESS_ADMIN_USER_IDS = {"23325864"}
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(tmp) / "allowed.json"):
-                sent = []
-                with mock.patch.object(b, "send_text", side_effect=lambda target, text, buttons=None: sent.append((target, text, buttons)) or {}):
-                    with mock.patch.object(b, "answer_callback"):
-                        b.handle({"user_id": 23325864}, "", "access:allow:100", "cb1")
+                shown = []
+                requests = []
+
+                def fake_request(method, path, params=None, body=None, **_kwargs):
+                    requests.append((method, path, params, body))
+                    return {"success": True}
+
+                with mock.patch.object(b, "show_menu", side_effect=lambda target, text, buttons: shown.append((target, text, buttons))):
+                    with mock.patch.object(b, "request", side_effect=fake_request):
+                        with mock.patch.object(b, "answer_callback"):
+                            b.handle({"user_id": 23325864}, "", "access:allow:100", "cb1", "admin-message-1")
 
                 self.assertIn("100", b.load_allowed_users())
-                self.assertEqual(sent[0][0], {"user_id": "100"})
+                self.assertEqual(shown[0][0], {"user_id": "100"})
+                self.assertIn("Доступ разрешен", shown[0][1])
+                self.assertEqual(shown[0][2], b.main_buttons())
+                self.assertIn(("PUT", "/messages", {"message_id": "admin-message-1"}, {"text": "Пользователь 100 разрешен."}), requests)
 
-                shown = []
+                shown.clear()
                 with mock.patch.object(b, "show_menu", side_effect=lambda _target, text, _buttons: shown.append(text)):
                     b.handle({"user_id": 100}, "/start")
 
         self.assertIn("Бот СГСН", shown[0])
+
+    def test_admin_denies_access_and_removes_request_buttons(self):
+        b.ACCESS_ADMIN_USER_IDS = {"23325864"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(tmp) / "allowed.json"):
+                sent = []
+                requests = []
+
+                def fake_request(method, path, params=None, body=None, **_kwargs):
+                    requests.append((method, path, params, body))
+                    return {"success": True}
+
+                with mock.patch.object(b, "send_text", side_effect=lambda target, text, buttons=None: sent.append((target, text, buttons)) or {}):
+                    with mock.patch.object(b, "request", side_effect=fake_request):
+                        with mock.patch.object(b, "answer_callback"):
+                            b.handle({"user_id": 23325864}, "", "access:deny:100", "cb1", "admin-message-1")
+
+                self.assertNotIn("100", b.load_allowed_users())
+                self.assertEqual(sent[0][0], {"user_id": "100"})
+                self.assertIn("отклонен", sent[0][1])
+                self.assertIn(("PUT", "/messages", {"message_id": "admin-message-1"}, {"text": "Пользователь 100 отклонен."}), requests)
 
     def test_non_admin_cannot_approve_access(self):
         b.ACCESS_ADMIN_USER_IDS = {"23325864"}

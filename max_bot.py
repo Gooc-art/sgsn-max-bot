@@ -267,7 +267,17 @@ def access_buttons(user_id: object) -> list[list[tuple[str, str]]]:
     return [[("✅ Разрешить", f"access:allow:{normalized}"), ("❌ Запретить", f"access:deny:{normalized}")]]
 
 
-def handle_access_decision(target: dict, action: str, callback_id: str) -> bool:
+def resolve_access_admin_message(target: dict, source_message_id: str, text: str) -> None:
+    if source_message_id:
+        try:
+            request("PUT", "/messages", {"message_id": source_message_id}, {"text": text[:4000]})
+            return
+        except Exception as exc:
+            print(f"access admin message edit error: {exc}", file=sys.stderr)
+    send_text(target, text)
+
+
+def handle_access_decision(target: dict, action: str, callback_id: str, source_message_id: str = "") -> bool:
     if not action.startswith(("access:allow:", "access:deny:")):
         return False
     if not is_admin(target.get("user_id")):
@@ -280,14 +290,14 @@ def handle_access_decision(target: dict, action: str, callback_id: str) -> bool:
     if allowed:
         users.add(user_id)
         save_allowed_users(users)
-        send_text({"user_id": user_id}, "Доступ открыт. Нажмите /start.")
+        show_menu({"user_id": user_id}, "Доступ разрешен.\n\nБот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
         text = f"Пользователь {user_id} разрешен."
     else:
         send_text({"user_id": user_id}, "Доступ отклонен администратором.")
         text = f"Пользователь {user_id} отклонен."
     if callback_id:
         answer_callback(callback_id, text)
-    send_text(target, text)
+    resolve_access_admin_message(target, source_message_id, text)
     return True
 
 
@@ -539,7 +549,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             safe_ack_callback(callback_id)
             return
         processed_callbacks[callback_id] = now
-    if handle_access_decision(target, action, callback_id):
+    if handle_access_decision(target, action, callback_id, source_message_id):
         return
     if not is_allowed(target):
         request_access(target)
