@@ -86,8 +86,7 @@ Push в `main` автоматически выкладывает код в:
 $HOME/sgsn-max-bot
 ```
 
-Workflow деплоя только обновляет файлы. Для перезапуска MAX-бота используйте
-ручной workflow `.github/workflows/max-bot.yml`.
+После обновления файлов workflow деплоя перезапускает `sgsn-max-bot.service`.
 
 Статус runner проверяется на странице Actions runners в GitHub.
 
@@ -130,6 +129,25 @@ systemctl --user restart sgsn-max-bot.service
 - `/status` — статус последней задачи.
 - `/weekly_here` — сохранить текущий групповой чат для воскресных уведомлений СГСН.
 - `/cancel` — отмена ввода.
+
+### Онлайн-консультант
+
+Консультант работает в личном чате с ботом и отправляет вопросы в GigaChat.
+Для настройки добавьте отдельный файл `~/.config/sgsn-max-bot/gigachat.env`
+с правами `600` и переменной `GIGACHAT_AUTH_KEY`. Укажите файл в настройках
+службы командой `systemctl --user edit sgsn-max-bot.service`:
+
+```ini
+[Service]
+EnvironmentFile=-%h/.config/sgsn-max-bot/gigachat.env
+```
+
+Перезапустите службу командой `systemctl --user restart sgsn-max-bot.service`.
+При необходимости задайте в том же файле `GIGACHAT_SCOPE` (по умолчанию
+`GIGACHAT_API_PERS`), `GIGACHAT_MODEL` (по умолчанию `GigaChat`) или
+`GIGACHAT_CA_FILE` (путь к доверенному PEM-файлу, если системное хранилище
+не содержит нужный сертификат). Откройте «Онлайн консультант» в MAX
+и задайте тестовый вопрос.
 
 Автоуведомление по СГСН:
 

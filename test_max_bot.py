@@ -1,4 +1,6 @@
 import datetime as dt
+import json
+import queue
 import tempfile
 import unittest
 from unittest import mock
@@ -207,6 +209,66 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_consultant_routes_private_question_and_displays_answer(self):
+        requests = queue.Queue()
+        target = {"chat_id": 7, "user_id": 42, "_private_chat": True}
+        question = "Какая должна быть толщина кладки?"
+        answer = "Уточните материал кладки и назначение стены."
+
+        with (
+            mock.patch.object(b.gigachat, "AUTH_KEY", "test-key"),
+            mock.patch.object(b, "consultation_queue", requests),
+            mock.patch.object(b, "show_menu") as show_menu,
+            mock.patch.object(b.gigachat.GigaChat, "answer", return_value=answer) as complete,
+        ):
+            b.handle(target, "", "consultant")
+            b.handle(target, question)
+            queued = requests.get_nowait()
+            with mock.patch.object(requests, "get", side_effect=[queued, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.consultation_worker()
+
+            complete.assert_called_once_with([{"role": "user", "content": question}])
+            show_menu.assert_called_with(target, answer, b.CONSULTATION_BUTTONS)
+            self.assertFalse(b.sessions["7"].consultation.pending)
+            b.handle(target, "/start")
+            self.assertIsNone(b.sessions["7"].consultation)
+
+    def test_consultant_does_not_send_group_messages(self):
+        target = {"chat_id": 7, "user_id": 42}
+        with (
+            mock.patch.object(b.gigachat, "AUTH_KEY", "test-key"),
+            mock.patch.object(b, "show_menu") as show_menu,
+            mock.patch.object(b.consultation_queue, "put_nowait") as enqueue,
+        ):
+            b.handle(target, "", "consultant")
+            self.assertIn("личный чат", show_menu.call_args.args[1])
+            b.handle(target, "Вопрос из группы")
+            enqueue.assert_not_called()
+
+    def test_gigachat_exchanges_auth_key_and_reuses_access_token(self):
+        client = b.gigachat.GigaChat()
+        messages = [{"role": "user", "content": "Вопрос"}]
+        completion = {"choices": [{"message": {"content": "Ответ"}}]}
+        expires_at = 1100 * 1000
+        with (
+            mock.patch.object(b.gigachat, "AUTH_KEY", "test-key"),
+            mock.patch.object(b.gigachat.time, "time", return_value=1000),
+            mock.patch.object(client, "request", side_effect=[
+                {"access_token": "test-token", "expires_at": expires_at}, completion, completion,
+            ]) as send,
+        ):
+            self.assertEqual(client.answer(messages), "Ответ")
+            self.assertEqual(client.answer(messages), "Ответ")
+
+        oauth, first_answer, second_answer = [call.args for call in send.call_args_list]
+        self.assertEqual(oauth[0], b.gigachat.OAUTH_URL)
+        self.assertEqual(oauth[2]["Authorization"], "Basic test-key")
+        for url, body, headers in (first_answer, second_answer):
+            self.assertEqual(url, b.gigachat.COMPLETIONS_URL)
+            self.assertEqual(headers["Authorization"], "Bearer test-token")
+            self.assertEqual(json.loads(body)["messages"][1:], messages)
 
     def test_current_callback_edits_menu_without_deleting_it(self):
         b.sessions.clear()
@@ -727,7 +789,7 @@ class MaxBotTest(unittest.TestCase):
         old_count = b.WORKER_COUNT
         b.WORKER_COUNT = 3
         try:
-            with mock.patch.object(b.threading, "Thread") as thread_cls:
+            with mock.patch.object(b.gigachat, "AUTH_KEY", ""), mock.patch.object(b.threading, "Thread") as thread_cls:
                 with mock.patch.object(b, "poll", side_effect=KeyboardInterrupt):
                     with mock.patch.object(b.sys, "argv", ["max_bot.py", "--poll"]):
                         with self.assertRaises(KeyboardInterrupt):

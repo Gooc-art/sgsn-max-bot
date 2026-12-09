@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import gigachat
 from sud_export import COURTS
 
 
@@ -39,6 +40,12 @@ ALLOWED_USERS_FILE = Path(os.environ.get("SGSN_ALLOWED_USERS_FILE", "~/.config/s
 
 
 @dataclass
+class Consultation:
+    messages: list[dict[str, str]] = field(default_factory=list)
+    pending: bool = False
+
+
+@dataclass
 class Session:
     step: str = ""
     prev_step: str = ""
@@ -47,6 +54,7 @@ class Session:
     court: str | None = None
     last_job: str | None = None
     menu_message_id: str | None = None
+    consultation: Consultation | None = None
 
 
 @dataclass
@@ -66,6 +74,8 @@ class Job:
 sessions: dict[str, Session] = {}
 jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
+consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
+CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 menu_lock = threading.RLock()
 processed_callbacks: dict[str, float] = {}
 CALLBACK_TTL_SECONDS = 5 * 60
@@ -189,6 +199,45 @@ def safe_show_menu(target: dict, text: str, buttons: list[list[tuple[str, str]]]
         show_menu(target, text, buttons)
     except Exception as exc:
         print(f"menu send error: {exc}", file=sys.stderr)
+
+
+def ask_consultant(target: dict, consultation: Consultation, text: str) -> None:
+    if not text or len(text) > 2000:
+        show_menu(target, "Напишите вопрос длиной до 2000 символов.", CONSULTATION_BUTTONS)
+    elif consultation.pending:
+        show_menu(target, "Подождите ответа на предыдущий вопрос.", CONSULTATION_BUTTONS)
+    else:
+        consultation.pending = True
+        try:
+            consultation_queue.put_nowait((target, consultation, text))
+        except queue.Full:
+            consultation.pending = False
+            show_menu(target, "Консультант занят. Попробуйте чуть позже.", CONSULTATION_BUTTONS)
+
+
+def consultation_worker() -> None:
+    client = gigachat.GigaChat()
+    while True:
+        target, consultation, text = consultation_queue.get()
+        try:
+            sess = sessions[session_key(target)]
+            if sess.step != "consultant" or sess.consultation is not consultation:
+                continue
+            messages = [*consultation.messages, {"role": "user", "content": text}]
+            try:
+                answer = client.answer(messages)[:4000]
+            except Exception as exc:
+                # Provider errors can contain request data. Log only the failure category.
+                status = f" HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
+                print(f"GigaChat error: {type(exc).__name__}{status}", file=sys.stderr)
+                answer = "Не удалось получить ответ от GigaChat. Попробуйте позже."
+            else:
+                consultation.messages = [*messages, {"role": "assistant", "content": answer}][-6:]
+            if sess.step == "consultant" and sess.consultation is consultation:
+                safe_show_menu(target, answer, CONSULTATION_BUTTONS)
+        finally:
+            consultation.pending = False
+            consultation_queue.task_done()
 
 
 def answer_callback(callback_id: str, text: str = "") -> None:
@@ -531,6 +580,8 @@ def extract_event(update: dict) -> tuple[dict, str, str, str, str]:
     user_id = user.get("user_id") or message.get("user_id") or callback.get("user_id") or update.get("user_id")
     if chat_id:
         target["chat_id"] = chat_id
+        if chat.get("chat_type") == "dialog":
+            target["_private_chat"] = True
     if user_id:
         target["user_id"] = user_id
     contact = message.get("contact") or body.get("contact") or update.get("contact")
@@ -577,10 +628,13 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
 
     if action in {"/start", "start", "Старт", "main"}:
         sess.step = ""
+        sess.consultation = None
         if not callback_id:
             sess.menu_message_id = None
         show_menu(target, "Бот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
     elif action == "administrative":
+        if sess.step == "consultant":
+            sess.step = ""
         show_menu(target, "Административное производство", administrative_buttons())
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()
@@ -612,11 +666,14 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         else:
             show_menu(target, f"Последняя задача: {job.status}. Суд: {court_name(job.court)}. Записей: {job.rows}. Ошибка: {job.error or '-'}", buttons)
     elif action == "consultant":
-        show_menu(
-            target,
-            "Онлайн-консультант\n\nЗдесь можно будет задать вопрос ИИ прямо в MAX. Консультации пока недоступны.",
-            [[("🏠 Главное меню", "main")]],
-        )
+        if not gigachat.AUTH_KEY:
+            show_menu(target, "Онлайн-консультант пока недоступен.", CONSULTATION_BUTTONS)
+        elif target.get("chat_id") and not target.get("_private_chat"):
+            show_menu(target, "Откройте личный чат с ботом, чтобы задать вопрос консультанту.", CONSULTATION_BUTTONS)
+        else:
+            sess.step = "consultant"
+            sess.consultation = Consultation()
+            show_menu(target, "Напишите вопрос. Бот отправит его в GigaChat.", CONSULTATION_BUTTONS)
     elif action == "/weekly_here":
         if save_weekly_chat(target):
             show_menu(target, "Получатель сохранен для воскресных уведомлений по СГСН.", main_buttons())
@@ -624,6 +681,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             show_menu(target, "Не удалось определить получателя уведомлений.", main_buttons())
     elif action in {"cancel", "/cancel"}:
         sess.step = ""
+        sess.consultation = None
         show_menu(target, "Отменено.", administrative_buttons())
     elif action == "choose_court":
         sess.step = "period_court"
@@ -650,6 +708,9 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
                 show_menu(target, f"Принял, собираю отчет за {job.date_from:%d.%m.%Y}-{job.date_to:%d.%m.%Y}. Суд: {court_name(job.court)}. Это может занять несколько минут.", [[("📌 Статус выгрузки", "status")], [("🏠 Главное меню", "main")]])
             except ValueError as exc:
                 show_menu(target, str(exc), administrative_buttons())
+    elif sess.step == "consultant" and sess.consultation is not None:
+        if not (payload or callback_id or text.startswith("/")):
+            ask_consultant(target, sess.consultation, text)
     elif sess.step == "from":
         parsed = parse_ru_date(text)
         if not parsed:
@@ -703,6 +764,8 @@ def main() -> int:
         parser.error("use --poll")
     for _ in range(max(1, WORKER_COUNT)):
         threading.Thread(target=worker, daemon=True).start()
+    if gigachat.AUTH_KEY:
+        threading.Thread(target=consultation_worker, daemon=True).start()
     poll()
     return 0
 
