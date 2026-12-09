@@ -333,7 +333,19 @@ def upload_and_send_file(target: dict, path: Path, caption: str) -> None:
 
 
 def main_buttons() -> list[list[tuple[str, str]]]:
-    return [[("📊 Выгрузка за месяц", "month")], [("📅 Выбрать период", "period"), ("📌 Статус выгрузки", "status")], [("❌ Отмена", "cancel")]]
+    return [
+        [("Административное производство", "administrative")],
+        [("Онлайн консультант", "consultant")],
+    ]
+
+
+def administrative_buttons() -> list[list[tuple[str, str]]]:
+    return [
+        [("📊 Выгрузка за месяц", "month")],
+        [("📅 Выбрать период", "period"), ("📌 Статус выгрузки", "status")],
+        [("❌ Отмена", "cancel")],
+        [("🏠 Главное меню", "main")],
+    ]
 
 
 def nav_buttons(back: str = "main") -> list[tuple[str, str]]:
@@ -341,7 +353,7 @@ def nav_buttons(back: str = "main") -> list[tuple[str, str]]:
 
 
 def period_buttons() -> list[list[tuple[str, str]]]:
-    return [[("📆 Текущая неделя", "period_current"), ("📊 Прошлая неделя", "week")], [("✏️ Свой период", "period_custom")], nav_buttons()]
+    return [[("📆 Текущая неделя", "period_current"), ("📊 Прошлая неделя", "week")], [("✏️ Свой период", "period_custom")], nav_buttons("administrative")]
 
 
 def court_buttons(prefix: str) -> list[list[tuple[str, str]]]:
@@ -480,7 +492,7 @@ def worker() -> None:
                     upload_and_send_file(job.target, log, "Лог выполнения")
                 except Exception as exc:
                     print(f"log upload error {log}: {exc}", file=sys.stderr)
-            safe_show_menu(job.target, f"{done_message(job)} Можно запускать новую выгрузку.", main_buttons())
+            safe_show_menu(job.target, f"{done_message(job)} Можно запускать новую выгрузку.", administrative_buttons())
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)
@@ -568,6 +580,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if not callback_id:
             sess.menu_message_id = None
         show_menu(target, "Бот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
+    elif action == "administrative":
+        show_menu(target, "Административное производство", administrative_buttons())
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()
         sess.court = None
@@ -592,10 +606,17 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         show_menu(target, "Введите дату начала в формате ДД.ММ.ГГГГ.", [nav_buttons("period")])
     elif action == "status" or action == "/status":
         job = jobs.get(sess.last_job or "")
+        buttons = [[("🔄 Обновить статус", "status")], nav_buttons("administrative")]
         if not job:
-            show_menu(target, "Задач пока нет.", [[("🔄 Обновить статус", "status")], [("🏠 Главное меню", "main")]])
+            show_menu(target, "Задач пока нет.", buttons)
         else:
-            show_menu(target, f"Последняя задача: {job.status}. Суд: {court_name(job.court)}. Записей: {job.rows}. Ошибка: {job.error or '-'}", [[("🔄 Обновить статус", "status")], [("🏠 Главное меню", "main")]])
+            show_menu(target, f"Последняя задача: {job.status}. Суд: {court_name(job.court)}. Записей: {job.rows}. Ошибка: {job.error or '-'}", buttons)
+    elif action == "consultant":
+        show_menu(
+            target,
+            "Онлайн-консультант\n\nЗдесь можно будет задать вопрос ИИ прямо в MAX. Консультации пока недоступны.",
+            [[("🏠 Главное меню", "main")]],
+        )
     elif action == "/weekly_here":
         if save_weekly_chat(target):
             show_menu(target, "Получатель сохранен для воскресных уведомлений по СГСН.", main_buttons())
@@ -603,7 +624,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             show_menu(target, "Не удалось определить получателя уведомлений.", main_buttons())
     elif action in {"cancel", "/cancel"}:
         sess.step = ""
-        show_menu(target, "Отменено.", main_buttons())
+        show_menu(target, "Отменено.", administrative_buttons())
     elif action == "choose_court":
         sess.step = "period_court"
         show_menu(target, "Выберите суд.", court_buttons("court"))
@@ -628,7 +649,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
                 sess.step = "running"
                 show_menu(target, f"Принял, собираю отчет за {job.date_from:%d.%m.%Y}-{job.date_to:%d.%m.%Y}. Суд: {court_name(job.court)}. Это может занять несколько минут.", [[("📌 Статус выгрузки", "status")], [("🏠 Главное меню", "main")]])
             except ValueError as exc:
-                show_menu(target, str(exc), main_buttons())
+                show_menu(target, str(exc), administrative_buttons())
     elif sess.step == "from":
         parsed = parse_ru_date(text)
         if not parsed:

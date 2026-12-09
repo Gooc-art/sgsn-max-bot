@@ -183,9 +183,11 @@ class MaxBotTest(unittest.TestCase):
         b.sessions.clear()
         target = {"user_id": 42}
         calls = []
+        menus = []
 
         def fake_request(method, path, params=None, body=None):
             calls.append((method, path, params))
+            menus.append([button["payload"] for row in body["attachments"][0]["payload"]["buttons"] for button in row])
             if method == "POST":
                 return {"message": {"body": {"mid": "menu-1"}}}
             return {"success": True}
@@ -197,10 +199,12 @@ class MaxBotTest(unittest.TestCase):
             with mock.patch.object(b, "ack_callback"):
                 with mock.patch.object(b.time, "sleep"):
                     with mock.patch.object(b, "start_job", side_effect=fake_start_job):
-                        for i, payload in enumerate(("start", "period", "period_current", "court:all", "run_confirm")):
+                        for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT"])
+        self.assertEqual(menus[0], ["administrative", "consultant"])
+        self.assertEqual(menus[1], ["month", "period", "status", "cancel", "main"])
+        self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
 
@@ -385,7 +389,7 @@ class MaxBotTest(unittest.TestCase):
         b.sessions["42"] = b.Session(date_from=dt.date(2026, 7, 20), date_to=dt.date(2026, 7, 26))
         payloads = {
             payload
-            for keyboard_rows in (b.main_buttons(), b.period_buttons(), b.court_buttons("court"), b.confirm_buttons())
+            for keyboard_rows in (b.main_buttons(), b.administrative_buttons(), b.period_buttons(), b.court_buttons("court"), b.confirm_buttons())
             for row in keyboard_rows
             for _, payload in row
         }

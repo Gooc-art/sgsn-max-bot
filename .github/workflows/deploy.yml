@@ -18,3 +18,10 @@ jobs:
           git -C "$HOME/sgsn-max-bot" fetch origin main
           git -C "$HOME/sgsn-max-bot" reset --hard origin/main
           chmod +x "$HOME/sgsn-max-bot/sud_export.py" "$HOME/sgsn-max-bot/weekly_sgsn_notify.py"
+      - name: Restart SGSN MAX bot
+        run: |
+          set -eu
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user restart sgsn-max-bot.service
+          systemctl --user is-active sgsn-max-bot.service
