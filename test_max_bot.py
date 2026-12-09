@@ -247,26 +247,6 @@ class MaxBotTest(unittest.TestCase):
             b.handle(target, "Вопрос из группы")
             enqueue.assert_not_called()
 
-    def test_delete_probe_targets_only_its_command_message(self):
-        target = {"chat_id": 7, "user_id": 42, "_private_chat": True}
-        b.sessions["7"] = b.Session(step="consultant", menu_message_id="bot-menu")
-        with (
-            mock.patch.object(b, "request", return_value={"success": True}) as request,
-            mock.patch.object(b, "send_text") as send_text,
-        ):
-            b.handle(target, "/test_delete", source_message_id="test-command")
-
-        request.assert_called_once_with("DELETE", "/messages", {"message_id": "test-command"})
-        send_text.assert_called_once_with(target, "MAX подтвердил удаление тестового сообщения.")
-        self.assertEqual(b.sessions["7"].menu_message_id, "bot-menu")
-
-    def test_delete_probe_ignores_group_messages_and_callbacks(self):
-        with mock.patch.object(b, "request") as request:
-            b.handle({"chat_id": 7, "user_id": 42}, "/test_delete", source_message_id="group-message")
-            b.handle({"user_id": 42}, "", payload="/test_delete", source_message_id="callback-message")
-
-        self.assertTrue(all(call.args[0] != "DELETE" for call in request.call_args_list))
-
     def test_gigachat_exchanges_auth_key_and_reuses_access_token(self):
         client = b.gigachat.GigaChat()
         messages = [{"role": "user", "content": "Вопрос"}]

@@ -159,27 +159,6 @@ def send_text(target: dict, text: str, buttons: list[list[tuple[str, str]]] | No
     return response
 
 
-def test_delete_message(target: dict, source_message_id: str) -> None:
-    if target.get("chat_id") and not target.get("_private_chat"):
-        return
-    if not source_message_id:
-        send_text(target, "У тестового сообщения нет идентификатора. Отправьте /test_delete обычным сообщением.")
-        return
-    try:
-        response = request("DELETE", "/messages", {"message_id": source_message_id})
-    except urllib.error.HTTPError as error:
-        result = f"MAX отклонил удаление тестового сообщения (HTTP {error.code})."
-    except (OSError, ValueError):
-        result = "Не удалось получить подтверждение удаления от MAX."
-    else:
-        result = (
-            "MAX подтвердил удаление тестового сообщения."
-            if response.get("success") is True
-            else "MAX не подтвердил удаление тестового сообщения."
-        )
-    send_text(target, result)
-
-
 def send_contact_request(target: dict) -> None:
     body = {
         "text": "Доступ закрыт. Нажмите кнопку и поделитесь контактом, заявка уйдет администратору.",
@@ -653,8 +632,6 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if not callback_id:
             sess.menu_message_id = None
         show_menu(target, "Бот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
-    elif action == "/test_delete" and not (payload or callback_id):
-        test_delete_message(target, source_message_id)
     elif action == "administrative":
         if sess.step == "consultant":
             sess.step = ""
