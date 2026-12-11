@@ -70,6 +70,8 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(sent[0][2][0][0][1], "access:allow:100")
         self.assertEqual(sent[0][2][0][1][1], "access:deny:100")
         self.assertEqual(sent[1][0], target)
+        self.assertIn("«Получить ID»", sent[1][1])
+        self.assertEqual(sent[1][2], [[b.EMPLOYEE_ID_BUTTON]])
 
     def test_admin_allows_access_and_user_can_start(self):
         b.ACCESS_ADMIN_USER_IDS = {"23325864"}
@@ -90,6 +92,7 @@ class MaxBotTest(unittest.TestCase):
                 self.assertIn("100", b.load_allowed_users())
                 self.assertEqual(shown[0][0], {"user_id": "100"})
                 self.assertIn("Доступ разрешен", shown[0][1])
+                self.assertIn("«Получить ID»", shown[0][1])
                 self.assertEqual(shown[0][2], b.main_buttons())
                 self.assertEqual(requests, [("DELETE", "/messages", {"message_id": "admin-message-1"}, None)])
 

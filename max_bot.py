@@ -83,6 +83,7 @@ consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(ma
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("Получить ID", "employee_id")
 EMPLOYEE_CANCEL_BUTTONS = [[("Отмена", "employee_cancel")]]
+EMPLOYEE_ID_HINT = "Чтобы попасть в список сотрудников, нажмите «Получить ID» и введите ФИО."
 menu_lock = threading.RLock()
 processed_callbacks: dict[str, float] = {}
 CALLBACK_TTL_SECONDS = 5 * 60
@@ -364,7 +365,7 @@ def handle_access_decision(target: dict, action: str, callback_id: str, source_m
     text = f"Пользователь {user_id} {'разрешен' if allowed else 'отклонен'}."
     try:
         if allowed:
-            show_menu({"user_id": user_id}, "Доступ разрешен.\n\nБот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
+            show_menu({"user_id": user_id}, f"Доступ разрешен.\n\n{EMPLOYEE_ID_HINT}", main_buttons())
         else:
             send_text({"user_id": user_id}, "Доступ отклонен администратором.")
     except Exception as error:
@@ -390,7 +391,11 @@ def request_access(target: dict) -> None:
             send_text({"user_id": normalize_user_id(admin_id)}, text, access_buttons(user_id))
         except Exception as exc:
             print(f"access request admin notify error: {exc}", file=sys.stderr)
-    send_text(target, "Контакт получен. Заявка отправлена администратору.")
+    send_text(
+        target,
+        f"Контакт получен. Заявка отправлена администратору.\n\n{EMPLOYEE_ID_HINT}",
+        [[EMPLOYEE_ID_BUTTON]],
+    )
 
 
 def upload_and_send_file(target: dict, path: Path, caption: str) -> None:
