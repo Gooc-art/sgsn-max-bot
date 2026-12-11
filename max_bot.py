@@ -22,6 +22,7 @@ from pathlib import Path
 
 import employee_registry
 import gigachat
+import google_sheets
 from sud_export import COURTS, write_xlsx
 
 
@@ -839,6 +840,8 @@ def main() -> int:
         threading.Thread(target=worker, daemon=True).start()
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
+    if google_sheets.enabled():
+        threading.Thread(target=google_sheets.sync_forever, daemon=True).start()
     poll()
     return 0
 

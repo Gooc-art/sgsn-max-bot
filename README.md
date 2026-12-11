@@ -142,6 +142,37 @@ systemctl --user restart sgsn-max-bot.service
 с MAX ID, отметками о совпадениях, повторяющихся ФИО и сотрудниках,
 которые ещё не отправили ID. Совпадение по ФИО не даёт доступ к боту.
 
+#### Синхронизация с Google Таблицей
+
+Создайте закрытую таблицу с отдельным листом для выгрузки. Включите Google Sheets API
+в проекте Google Cloud и дайте сервисному аккаунту право редактора только на эту
+таблицу. На сервере сохраните файл ключа аккаунта в
+`~/.config/sgsn-max-bot/google-service-account.json` с правами `600`.
+Для подписи запросов используется установленный на сервере `openssl`.
+
+Добавьте в `~/.config/sgsn-max-bot/google-sheets.env`:
+
+```dotenv
+SGSN_GOOGLE_SPREADSHEET_ID=идентификатор_таблицы_из_ссылки
+SGSN_GOOGLE_CREDENTIALS_FILE=/home/localadmin/.config/sgsn-max-bot/google-service-account.json
+SGSN_GOOGLE_TAB_ID=0
+```
+
+Для другого листа укажите число из `gid=` в ссылке. Подключите файл отдельным
+дополнением `~/.config/systemd/user/sgsn-max-bot.service.d/google-sheets.conf`:
+
+```ini
+[Service]
+EnvironmentFile=-%h/.config/sgsn-max-bot/google-sheets.env
+```
+
+Выполните `systemctl --user daemon-reload` и `systemctl --user restart sgsn-max-bot.service`.
+Бот загружает сохранённые записи при старте и проверяет обновления раз в минуту.
+Синхронизация полностью заменяет значения в колонках A–C выделенного листа.
+В них записываются ФИО, MAX ID и отметка сверки только для тех, кто отправил ID.
+Результат первого обновления можно проверить в таблице и журнале
+`journalctl --user -u sgsn-max-bot.service -n 40 --no-pager`.
+
 ### Онлайн-консультант
 
 Консультант работает в личном чате с ботом и отправляет вопросы в GigaChat.
