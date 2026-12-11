@@ -88,3 +88,8 @@ def comparison_rows() -> list[list[str]]:
         rows.append([name, user_id, status])
     rows.extend([name, "", "ID не получен"] for name in roster if name_key(name) not in registered_counts)
     return [["ФИО", "MAX ID", "Результат сверки"], *sorted(rows, key=lambda row: (name_key(row[0]), row[1]))]
+
+
+def registered_rows() -> list[list[str]]:
+    header, *rows = comparison_rows()
+    return [header, *(row for row in rows if row[1])]

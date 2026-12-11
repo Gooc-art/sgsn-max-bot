@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import ditable
 import employee_registry
 import gigachat
 import google_sheets
@@ -840,7 +841,9 @@ def main() -> int:
         threading.Thread(target=worker, daemon=True).start()
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
-    if google_sheets.enabled():
+    if ditable.enabled():
+        threading.Thread(target=ditable.sync_forever, daemon=True).start()
+    elif google_sheets.enabled():
         threading.Thread(target=google_sheets.sync_forever, daemon=True).start()
     poll()
     return 0

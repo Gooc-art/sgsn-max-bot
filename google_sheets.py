@@ -106,17 +106,12 @@ class GoogleSheets:
             raise
 
 
-def registered_rows() -> list[list[str]]:
-    header, *rows = employee_registry.comparison_rows()
-    return [header, *(row for row in rows if row[1])]
-
-
 def sync_forever() -> None:
     client = GoogleSheets()
     last_synced = None
     while True:
         try:
-            rows = registered_rows()
+            rows = employee_registry.registered_rows()
             if rows != last_synced:
                 client.write(rows)
                 last_synced = rows
