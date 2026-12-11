@@ -9,6 +9,7 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -19,8 +20,9 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import employee_registry
 import gigachat
-from sud_export import COURTS
+from sud_export import COURTS, write_xlsx
 
 
 API_BASE = os.environ.get("MAX_API_BASE", "https://platform-api2.max.ru")
@@ -55,6 +57,7 @@ class Session:
     last_job: str | None = None
     menu_message_id: str | None = None
     consultation: Consultation | None = None
+    employee_input: str = ""
 
 
 @dataclass
@@ -76,6 +79,8 @@ jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
 consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
+EMPLOYEE_ID_BUTTON = ("Получить ID", "employee_id")
+EMPLOYEE_CANCEL_BUTTONS = [[("Отмена", "employee_cancel")]]
 menu_lock = threading.RLock()
 processed_callbacks: dict[str, float] = {}
 CALLBACK_TTL_SECONDS = 5 * 60
@@ -136,7 +141,10 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
 def contact_keyboard() -> dict:
     return {
         "type": "inline_keyboard",
-        "payload": {"buttons": [[{"type": "request_contact", "text": "📱 Поделиться контактом"}]]},
+        "payload": {"buttons": [
+            [{"type": "request_contact", "text": "📱 Поделиться контактом"}],
+            [{"type": "callback", "text": EMPLOYEE_ID_BUTTON[0], "payload": EMPLOYEE_ID_BUTTON[1]}],
+        ]},
     }
 
 
@@ -385,7 +393,70 @@ def main_buttons() -> list[list[tuple[str, str]]]:
     return [
         [("Административное производство", "administrative")],
         [("Онлайн консультант", "consultant")],
+        [EMPLOYEE_ID_BUTTON],
     ]
+
+
+def handle_employee_registry(target: dict, sess: Session, text: str, payload: str, callback_id: str) -> bool:
+    action = payload or text
+    command = action in {"employee_id", "/myid", "employee_cancel", "/employee_roster", "/employees"}
+    if not command and not sess.employee_input:
+        return False
+    if not target.get("user_id") or (target.get("chat_id") and not target.get("_private_chat")):
+        if command:
+            safe_ack_callback(callback_id)
+            send_text(target, "Откройте личный чат с ботом.")
+        return command
+    if command:
+        safe_ack_callback(callback_id)
+    elif payload or callback_id or text.startswith("/") or contact_from_target(target):
+        sess.employee_input = ""
+        return False
+
+    if action in {"/employee_roster", "/employees"} or sess.employee_input == "roster":
+        if not is_admin(target["user_id"]):
+            sess.employee_input = ""
+            send_text(target, "Команда доступна администратору.")
+            return True
+
+    if action in {"employee_id", "/myid", "/employee_roster"} and sess.step == "consultant":
+        sess.step = ""
+        sess.consultation = None
+
+    if action == "/employees":
+        sess.employee_input = ""
+        with tempfile.TemporaryDirectory() as output:
+            path = Path(output) / "employees.xlsx"
+            write_xlsx(path, employee_registry.comparison_rows())
+            upload_and_send_file(target, path, "MAX ID сотрудников и результаты сверки")
+    elif action == "/employee_roster":
+        sess.employee_input = "roster"
+        show_menu(target, "Пришлите актуальный список одним сообщением. Одно ФИО на строку. Список заменит предыдущий.", EMPLOYEE_CANCEL_BUTTONS)
+    elif action in {"employee_id", "/myid"}:
+        sess.employee_input = "name"
+        show_menu(target, "Напишите фамилию, имя и отчество, если оно есть. Бот сохранит ФИО вместе с вашим MAX ID для сверки списка сотрудников.", EMPLOYEE_CANCEL_BUTTONS)
+    elif action == "employee_cancel":
+        sess.employee_input = ""
+        if is_allowed(target):
+            show_menu(target, "Ввод отменён.", main_buttons())
+        else:
+            send_contact_request(target)
+    else:
+        try:
+            if sess.employee_input == "roster":
+                count = employee_registry.replace_roster(text)
+                result = f"Список сохранён. Записей: {count}. Таблица сверки: /employees"
+            else:
+                user_id = normalize_user_id(target["user_id"])
+                name = employee_registry.save_registration(user_id, text)
+                result = f"Данные сохранены.\nФИО: {name}\nВаш MAX ID: {user_id}"
+        except ValueError as error:
+            show_menu(target, str(error), EMPLOYEE_CANCEL_BUTTONS)
+            return True
+        sess.employee_input = ""
+        buttons = main_buttons() if is_allowed(target) else [[EMPLOYEE_ID_BUTTON]]
+        show_menu(target, result, buttons)
+    return True
 
 
 def administrative_buttons() -> list[list[tuple[str, str]]]:
@@ -613,6 +684,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             return
         processed_callbacks[callback_id] = now
     if handle_access_decision(target, action, callback_id, source_message_id):
+        return
+    if handle_employee_registry(target, sess, text, payload, callback_id):
         return
     if not is_allowed(target):
         request_access(target)

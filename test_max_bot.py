@@ -3,6 +3,7 @@ import json
 import queue
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 import max_bot as b
@@ -52,6 +53,7 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(calls[0][1], "/messages")
         self.assertEqual(calls[0][2], {"user_id": 100})
         self.assertEqual(calls[0][3]["attachments"][0]["payload"]["buttons"][0][0]["type"], "request_contact")
+        self.assertEqual(calls[0][3]["attachments"][0]["payload"]["buttons"][1][0]["payload"], "employee_id")
 
     def test_contact_request_notifies_admin(self):
         b.ACCESS_ADMIN_USER_IDS = {"23325864"}
@@ -204,7 +206,7 @@ class MaxBotTest(unittest.TestCase):
                         for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual(menus[0], ["administrative", "consultant"])
+        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id"])
         self.assertEqual(menus[1], ["month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
@@ -246,6 +248,64 @@ class MaxBotTest(unittest.TestCase):
             self.assertIn("личный чат", show_menu.call_args.args[1])
             b.handle(target, "Вопрос из группы")
             enqueue.assert_not_called()
+
+    def test_employee_registration_and_admin_export(self):
+        admin = {"user_id": 42}
+        employee = {"user_id": 100}
+
+        def verify_export(target, path, _caption):
+            self.assertEqual(target, admin)
+            self.assertEqual(path.name, "employees.xlsx")
+            with zipfile.ZipFile(path) as workbook:
+                sheet = workbook.read("xl/worksheets/sheet1.xml").decode()
+            self.assertIn("Совпало по ФИО", sheet)
+            self.assertIn("ID не получен", sheet)
+            self.assertIn("Иванов Семён Иванович", sheet)
+            self.assertIn("100", sheet)
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(b.employee_registry, "DATABASE", b.Path(temp) / "employees.sqlite3"),
+            mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(temp) / "allowed.json"),
+            mock.patch.object(b, "show_menu") as show_menu,
+            mock.patch.object(b, "send_text") as send_text,
+            mock.patch.object(b, "upload_and_send_file", side_effect=verify_export) as upload,
+        ):
+            b.handle(employee, "", "employee_id")
+            self.assertIn("фамилию", show_menu.call_args.args[1])
+            b.handle(employee, "Неизвестный Пользователь")
+            b.handle(employee, "/myid")
+            b.handle(employee, "Иванов Семён Иванович")
+            self.assertIn("MAX ID: 100", show_menu.call_args.args[1])
+            self.assertFalse(b.is_allowed(employee))
+            b.handle(employee, "/employees")
+            upload.assert_not_called()
+            send_text.assert_called_once_with(employee, "Команда доступна администратору.")
+
+            b.handle(admin, "/employee_roster")
+            b.handle(admin, "иванов семен иванович\nПетров Пётр Петрович")
+            b.handle(admin, "/employees")
+            upload.assert_called_once()
+            rows = b.employee_registry.comparison_rows()
+            self.assertEqual(len(rows), 3)
+            self.assertNotIn("Неизвестный Пользователь", [row[0] for row in rows])
+
+    def test_registry_rejects_group_and_invalid_roster(self):
+        admin = {"user_id": 42}
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(b.employee_registry, "DATABASE", b.Path(temp) / "employees.sqlite3"),
+            mock.patch.object(b, "show_menu") as show_menu,
+            mock.patch.object(b, "send_text"),
+        ):
+            b.handle({"user_id": 100, "chat_id": 7}, "/myid")
+            self.assertFalse(b.employee_registry.DATABASE.exists())
+            b.handle(admin, "/employee_roster")
+            b.handle(admin, "Петров Пётр Петрович")
+            b.handle(admin, "/employee_roster")
+            b.handle(admin, "Иванов Иван Иванович\n1234567")
+            self.assertIn("Строка 2", show_menu.call_args.args[1])
+            self.assertEqual(b.employee_registry.comparison_rows()[1], ["Петров Пётр Петрович", "", "ID не получен"])
 
     def test_gigachat_exchanges_auth_key_and_reuses_access_token(self):
         client = b.gigachat.GigaChat()
