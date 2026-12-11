@@ -327,13 +327,25 @@ def access_buttons(user_id: object) -> list[list[tuple[str, str]]]:
 
 
 def resolve_access_admin_message(target: dict, source_message_id: str, text: str) -> None:
-    if source_message_id:
-        try:
-            request("PUT", "/messages", {"message_id": source_message_id}, {"text": text[:4000]})
+    if not source_message_id:
+        send_text(target, text)
+        return
+    params = {"message_id": source_message_id}
+    try:
+        if request("DELETE", "/messages", params).get("success") is True:
             return
-        except Exception as exc:
-            print(f"access admin message edit error: {exc}", file=sys.stderr)
-    send_text(target, text)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return
+        print(f"access admin message delete error: {error}", file=sys.stderr)
+    except Exception as error:
+        print(f"access admin message delete error: {error}", file=sys.stderr)
+    try:
+        result = request("PUT", "/messages", params, {"text": text[:4000], "attachments": []})
+        if result.get("success") is False:
+            print("access admin message edit was rejected", file=sys.stderr)
+    except Exception as error:
+        print(f"access admin message edit error: {error}", file=sys.stderr)
 
 
 def handle_access_decision(target: dict, action: str, callback_id: str, source_message_id: str = "") -> bool:
@@ -345,17 +357,23 @@ def handle_access_decision(target: dict, action: str, callback_id: str, source_m
         return True
     allowed = action.startswith("access:allow:")
     user_id = normalize_user_id(action.rsplit(":", 1)[1])
-    users = load_allowed_users()
     if allowed:
+        users = load_allowed_users()
         users.add(user_id)
         save_allowed_users(users)
-        show_menu({"user_id": user_id}, "Доступ разрешен.\n\nБот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
-        text = f"Пользователь {user_id} разрешен."
-    else:
-        send_text({"user_id": user_id}, "Доступ отклонен администратором.")
-        text = f"Пользователь {user_id} отклонен."
+    text = f"Пользователь {user_id} {'разрешен' if allowed else 'отклонен'}."
+    try:
+        if allowed:
+            show_menu({"user_id": user_id}, "Доступ разрешен.\n\nБот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
+        else:
+            send_text({"user_id": user_id}, "Доступ отклонен администратором.")
+    except Exception as error:
+        print(f"access decision user notification error: {error}", file=sys.stderr)
     if callback_id:
-        answer_callback(callback_id, text)
+        try:
+            answer_callback(callback_id, text)
+        except Exception as error:
+            print(f"access decision callback error: {error}", file=sys.stderr)
     resolve_access_admin_message(target, source_message_id, text)
     return True
 

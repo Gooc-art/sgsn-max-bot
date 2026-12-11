@@ -91,7 +91,7 @@ class MaxBotTest(unittest.TestCase):
                 self.assertEqual(shown[0][0], {"user_id": "100"})
                 self.assertIn("Доступ разрешен", shown[0][1])
                 self.assertEqual(shown[0][2], b.main_buttons())
-                self.assertIn(("PUT", "/messages", {"message_id": "admin-message-1"}, {"text": "Пользователь 100 разрешен."}), requests)
+                self.assertEqual(requests, [("DELETE", "/messages", {"message_id": "admin-message-1"}, None)])
 
                 shown.clear()
                 with mock.patch.object(b, "show_menu", side_effect=lambda _target, text, _buttons: shown.append(text)):
@@ -99,7 +99,7 @@ class MaxBotTest(unittest.TestCase):
 
         self.assertIn("Бот СГСН", shown[0])
 
-    def test_admin_denies_access_and_removes_request_buttons(self):
+    def test_admin_denies_access_and_deletes_request(self):
         b.ACCESS_ADMIN_USER_IDS = {"23325864"}
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(tmp) / "allowed.json"):
@@ -118,7 +118,25 @@ class MaxBotTest(unittest.TestCase):
                 self.assertNotIn("100", b.load_allowed_users())
                 self.assertEqual(sent[0][0], {"user_id": "100"})
                 self.assertIn("отклонен", sent[0][1])
-                self.assertIn(("PUT", "/messages", {"message_id": "admin-message-1"}, {"text": "Пользователь 100 отклонен."}), requests)
+                self.assertEqual(requests, [("DELETE", "/messages", {"message_id": "admin-message-1"}, None)])
+
+    def test_access_request_buttons_removed_if_delete_is_rejected(self):
+        target = {"user_id": 42}
+        with (
+            mock.patch.object(b, "request", side_effect=[{"success": False}, {"success": True}]) as request,
+            mock.patch.object(b, "send_text") as send_text,
+            mock.patch.object(b, "answer_callback", side_effect=RuntimeError("notification failed")),
+        ):
+            b.handle(target, "", "access:deny:100", "cb1", "admin-message-1")
+
+        self.assertEqual(request.call_args_list, [
+            mock.call("DELETE", "/messages", {"message_id": "admin-message-1"}),
+            mock.call("PUT", "/messages", {"message_id": "admin-message-1"}, {
+                "text": "Пользователь 100 отклонен.",
+                "attachments": [],
+            }),
+        ])
+        send_text.assert_called_once_with({"user_id": "100"}, "Доступ отклонен администратором.")
 
     def test_non_admin_cannot_approve_access(self):
         b.ACCESS_ADMIN_USER_IDS = {"23325864"}
