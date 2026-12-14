@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import employee_registry
@@ -78,8 +78,52 @@ def employee_message(user_id: str) -> str:
     if employee is None or not employee["periods"]:
         return f"В графике на {schedule['year']} год для вас пока нет дат отпуска."
     lines = [f"График отпусков на {schedule['year']} год", employee["name"], ""]
-    for start, end in sorted(employee["periods"]):
-        first = date.fromisoformat(start).strftime("%d.%m.%Y")
-        last = date.fromisoformat(end).strftime("%d.%m.%Y")
-        lines.append(f"• {first}" if start == end else f"• {first} – {last}")
+    lines.extend(f"• {format_period(start, end)}" for start, end in sorted(employee["periods"]))
     return "\n".join(lines)
+
+
+def format_period(start: str, end: str) -> str:
+    first = date.fromisoformat(start).strftime("%d.%m.%Y")
+    if start == end:
+        return first
+    last = date.fromisoformat(end).strftime("%d.%m.%Y")
+    return f"{first} – {last}"
+
+
+def due_reminders(user_ids: set[str], today: date) -> list[tuple[str, str, str]]:
+    try:
+        employees = load_schedule()["employees"]
+    except FileNotFoundError:
+        return []
+    today_iso = today.isoformat()
+    last_due = (today + timedelta(days=14)).isoformat()
+    result = []
+    with employee_registry.database() as connection:
+        connection.execute("BEGIN")
+        for user_id in sorted(user_ids):
+            employee = employees.get(employee_key(connection, user_id))
+            if employee:
+                result.extend(
+                    (user_id, start, end)
+                    for start, end in sorted(employee["periods"])
+                    if today_iso < start <= last_due
+                )
+    return result
+
+
+def claim_reminder(user_id: str, start: str, now: int, retry_at: int) -> bool:
+    with employee_registry.database() as connection:
+        return connection.execute(
+            "INSERT INTO vacation_reminders (user_id, start_date, retry_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id, start_date) DO UPDATE SET retry_at = excluded.retry_at "
+            "WHERE vacation_reminders.sent = 0 AND vacation_reminders.retry_at <= ?",
+            (user_id, start, retry_at, now),
+        ).rowcount == 1
+
+
+def mark_reminder_sent(user_id: str, start: str, retry_at: int) -> None:
+    with employee_registry.database() as connection:
+        connection.execute(
+            "UPDATE vacation_reminders SET sent = 1 WHERE user_id = ? AND start_date = ? AND retry_at = ?",
+            (user_id, start, retry_at),
+        )

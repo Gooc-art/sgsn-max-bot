@@ -19,6 +19,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import ditable
 import employee_registry
@@ -304,6 +305,39 @@ def is_admin(user_id: object) -> bool:
 def is_allowed(target: dict) -> bool:
     user_id = target.get("user_id")
     return bool(user_id) and (is_admin(user_id) or normalize_user_id(user_id) in load_allowed_users())
+
+
+def send_due_vacation_reminders(now: datetime) -> None:
+    if now.hour < 9:
+        return
+    approved = load_allowed_users() | {normalize_user_id(user_id) for user_id in ACCESS_ADMIN_USER_IDS}
+    for user_id, start, end in vacation_schedule.due_reminders(approved, now.date()):
+        stamp = int(time.time())
+        retry_at = stamp + max(300, HTTP_TIMEOUT_SECONDS + 60)
+        if not vacation_schedule.claim_reminder(user_id, start, stamp, retry_at):
+            continue
+        try:
+            response = send_text(
+                {"user_id": user_id},
+                f"Напоминание о предстоящем отпуске.\nДаты: {vacation_schedule.format_period(start, end)}.",
+            )
+            if response.get("success") is False:
+                raise RuntimeError("MAX rejected the vacation reminder")
+        except Exception as error:
+            status = f" HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else ""
+            print(f"Vacation reminder failed: {type(error).__name__}{status}", file=sys.stderr)
+        else:
+            vacation_schedule.mark_reminder_sent(user_id, start, retry_at)
+
+
+def vacation_reminder_worker() -> None:
+    timezone = ZoneInfo("Asia/Yekaterinburg")
+    while True:
+        try:
+            send_due_vacation_reminders(datetime.now(timezone))
+        except Exception as error:
+            print(f"Vacation reminder check failed: {type(error).__name__}", file=sys.stderr)
+        time.sleep(60)
 
 
 def contact_from_target(target: dict) -> dict:
@@ -908,6 +942,7 @@ def main() -> int:
         threading.Thread(target=worker, daemon=True).start()
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
+    threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if ditable.enabled():
         threading.Thread(target=ditable.sync_forever, daemon=True).start()
     elif google_sheets.enabled():

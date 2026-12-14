@@ -37,6 +37,11 @@ def database():
         connection.execute("CREATE TABLE IF NOT EXISTS roster (full_name TEXT NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS vacation_links (user_id TEXT PRIMARY KEY, name_key TEXT NOT NULL UNIQUE)")
         connection.execute("CREATE TABLE IF NOT EXISTS vacation_revocations (user_id TEXT PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS vacation_reminders ("
+            "user_id TEXT NOT NULL, start_date TEXT NOT NULL, retry_at INTEGER NOT NULL, "
+            "sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, start_date))"
+        )
         yield connection
 
 

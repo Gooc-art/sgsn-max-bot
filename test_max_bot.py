@@ -929,7 +929,50 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 3)
+        self.assertEqual(thread_cls.call_count, 4)
+        thread_cls.assert_any_call(target=b.vacation_reminder_worker, daemon=True)
+
+    def test_vacation_reminder_sends_to_approved_employee_once_and_retries(self):
+        names = {100: "Иванов Семён Иванович", 101: "Петров Пётр Петрович"}
+        schedule = {
+            "year": 2027,
+            "employees": {
+                b.employee_registry.name_key(name): {
+                    "name": name,
+                    "periods": [["2027-03-09", "2027-03-12"], ["2027-07-26", "2027-09-03"]],
+                }
+                for name in names.values()
+            },
+        }
+        local_time = dt.datetime(2027, 2, 23, 9, tzinfo=b.ZoneInfo("Asia/Yekaterinburg"))
+        with tempfile.TemporaryDirectory() as temp:
+            path = b.Path(temp) / "vacations.json"
+            path.write_text(json.dumps(schedule), encoding="utf-8")
+            with (
+                mock.patch.object(b.vacation_schedule, "SCHEDULE_FILE", path),
+                mock.patch.object(b.employee_registry, "DATABASE", b.Path(temp) / "employees.sqlite3"),
+                mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(temp) / "allowed.json"),
+                mock.patch.object(b, "send_text", side_effect=[TimeoutError(), {"success": True}]) as send,
+                mock.patch.object(b.time, "time", return_value=int(local_time.timestamp())) as clock,
+            ):
+                b.save_allowed_users({"100"})
+                b.employee_registry.replace_roster("\n".join(names.values()))
+                for user_id, name in names.items():
+                    b.employee_registry.save_registration(str(user_id), name)
+
+                b.send_due_vacation_reminders(local_time - dt.timedelta(days=1))
+                b.send_due_vacation_reminders(local_time.replace(hour=8, minute=59))
+                send.assert_not_called()
+                b.send_due_vacation_reminders(local_time)
+                b.send_due_vacation_reminders(local_time + dt.timedelta(minutes=1))
+                self.assertEqual(send.call_count, 1)
+
+                clock.return_value += max(300, b.HTTP_TIMEOUT_SECONDS + 60)
+                b.send_due_vacation_reminders(local_time + dt.timedelta(minutes=5))
+                b.send_due_vacation_reminders(local_time + dt.timedelta(days=1))
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_args.args[0], {"user_id": "100"})
+                self.assertIn("09.03.2027 – 12.03.2027", send.call_args.args[1])
 
     def test_save_weekly_chat_writes_chat_id(self):
         with tempfile.TemporaryDirectory() as tmp:
