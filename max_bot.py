@@ -501,17 +501,20 @@ def handle_vacation(target: dict, sess: Session, action: str) -> None:
 def handle_employee_registry(target: dict, sess: Session, text: str, payload: str, callback_id: str) -> bool:
     action = payload or text
     command = action in {"employee_id", "/myid", "employee_cancel", "/employee_roster", "/employees"}
-    if not command and not sess.employee_input:
-        return False
     if not target.get("user_id") or (target.get("chat_id") and not target.get("_private_chat")):
         if command:
             safe_ack_callback(callback_id)
             send_text(target, "Откройте личный чат с ботом.")
         return command
+    user_id = normalize_user_id(target["user_id"])
+    now = int(time.time())
+    if not command and not sess.employee_input and not employee_registry.registration_pending(user_id, now):
+        return False
     if command:
         safe_ack_callback(callback_id)
     elif payload or callback_id or text.startswith("/") or contact_from_target(target):
         sess.employee_input = ""
+        employee_registry.cancel_registration(user_id)
         return False
 
     if action in {"/employee_roster", "/employees"} or sess.employee_input == "roster":
@@ -526,37 +529,47 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
 
     if action == "/employees":
         sess.employee_input = ""
+        employee_registry.cancel_registration(user_id)
         with tempfile.TemporaryDirectory() as output:
             path = Path(output) / "employees.xlsx"
             write_xlsx(path, employee_registry.comparison_rows())
             upload_and_send_file(target, path, "MAX ID сотрудников и результаты сверки")
     elif action == "/employee_roster":
+        employee_registry.cancel_registration(user_id)
         sess.employee_input = "roster"
         show_menu(target, "Пришлите актуальный список одним сообщением. Одно ФИО на строку. Список заменит предыдущий.", EMPLOYEE_CANCEL_BUTTONS)
     elif action in {"employee_id", "/myid"}:
-        sess.employee_input = "name"
-        show_menu(target, "Напишите фамилию, имя и отчество как в списке сотрудников. При совпадении бот сохранит ФИО вместе с вашим MAX ID.", EMPLOYEE_CANCEL_BUTTONS)
+        sess.employee_input = ""
+        employee_registry.begin_registration(user_id, now)
+        sess.menu_message_id = message_id(send_text(
+            target,
+            "Напишите фамилию, имя и отчество как в списке сотрудников. При совпадении бот сохранит ФИО вместе с вашим MAX ID.",
+            EMPLOYEE_CANCEL_BUTTONS,
+        ))
     elif action == "employee_cancel":
         sess.employee_input = ""
+        employee_registry.cancel_registration(user_id)
         if is_allowed(target):
             show_menu(target, "Ввод отменён.", main_buttons())
         else:
             send_contact_request(target)
-    else:
+    elif sess.employee_input == "roster":
         try:
-            if sess.employee_input == "roster":
-                count = employee_registry.replace_roster(text)
-                result = f"Список сохранён. Записей: {count}. Таблица сверки: /employees"
-            else:
-                user_id = normalize_user_id(target["user_id"])
-                name = employee_registry.save_registration(user_id, text)
-                result = f"Данные сохранены. ФИО совпало со списком.\nФИО: {name}\nВаш MAX ID: {user_id}"
+            count = employee_registry.replace_roster(text)
         except ValueError as error:
             show_menu(target, str(error), EMPLOYEE_CANCEL_BUTTONS)
             return True
         sess.employee_input = ""
+        show_menu(target, f"Список сохранён. Записей: {count}. Таблица сверки: /employees", main_buttons())
+    else:
+        try:
+            name = employee_registry.save_registration(user_id, text)
+        except ValueError as error:
+            sess.menu_message_id = message_id(send_text(target, str(error), EMPLOYEE_CANCEL_BUTTONS))
+            return True
         buttons = main_buttons() if is_allowed(target) else [[EMPLOYEE_ID_BUTTON]]
-        show_menu(target, result, buttons)
+        result = f"Данные сохранены. ФИО совпало со списком.\nФИО: {name}\nВаш MAX ID: {user_id}"
+        sess.menu_message_id = message_id(send_text(target, result, buttons))
     return True
 
 

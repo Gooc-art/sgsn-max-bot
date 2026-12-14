@@ -35,6 +35,7 @@ def database():
     with closing(sqlite3.connect(DATABASE)) as connection, connection:
         connection.execute("CREATE TABLE IF NOT EXISTS registrations (user_id TEXT PRIMARY KEY, full_name TEXT NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS roster (full_name TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS registration_requests (user_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS vacation_links (user_id TEXT PRIMARY KEY, name_key TEXT NOT NULL UNIQUE)")
         connection.execute("CREATE TABLE IF NOT EXISTS vacation_revocations (user_id TEXT PRIMARY KEY)")
         connection.execute(
@@ -64,6 +65,31 @@ def write_registration(connection: sqlite3.Connection, user_id: str, name: str) 
     )
 
 
+def begin_registration(user_id: str, now: int) -> None:
+    with database() as connection:
+        connection.execute("DELETE FROM registration_requests WHERE expires_at <= ?", (now,))
+        connection.execute(
+            "INSERT INTO registration_requests (user_id, expires_at) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET expires_at = excluded.expires_at",
+            (user_id, now + 3600),
+        )
+
+
+def registration_pending(user_id: str, now: int) -> bool:
+    if not DATABASE.is_file():
+        return False
+    with database() as connection:
+        return connection.execute(
+            "SELECT 1 FROM registration_requests WHERE user_id = ? AND expires_at > ?", (user_id, now),
+        ).fetchone() is not None
+
+
+def cancel_registration(user_id: str) -> None:
+    if DATABASE.is_file():
+        with database() as connection:
+            connection.execute("DELETE FROM registration_requests WHERE user_id = ?", (user_id,))
+
+
 def save_registration(user_id: str, text: str) -> str:
     key = name_key(full_name(text))
     with database() as connection:
@@ -84,6 +110,7 @@ def save_registration(user_id: str, text: str) -> str:
         if current and name_key(current[0]) != key and roster_matches(connection, name_key(current[0])):
             raise ValueError("Для изменения зарегистрированного ФИО обратитесь к администратору.")
         write_registration(connection, user_id, matches[0])
+        connection.execute("DELETE FROM registration_requests WHERE user_id = ?", (user_id,))
     return matches[0]
 
 

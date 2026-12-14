@@ -271,7 +271,7 @@ class MaxBotTest(unittest.TestCase):
                 self.assertIn("• 01.06.2027", message)
                 b.handle(other, "/myid")
                 b.handle(other, name)
-                self.assertIn("требует проверки", show_menu.call_args.args[1])
+                self.assertIn("требует проверки", send_text.call_args.args[1])
                 b.handle(other, "", "vacation")
                 self.assertNotIn("09.03.2027", show_menu.call_args.args[1])
                 b.handle({"user_id": 100, "chat_id": 7}, "/vacation")
@@ -344,17 +344,19 @@ class MaxBotTest(unittest.TestCase):
         ):
             b.handle(admin, "/employee_roster")
             b.handle(admin, "Иванов Семён Иванович\nПетров Пётр Петрович")
-            b.handle(employee, "", "employee_id")
-            self.assertIn("фамилию", show_menu.call_args.args[1])
+            b.handle({**employee, "chat_id": 7, "_private_chat": True}, "", "employee_id")
+            self.assertIn("фамилию", send_text.call_args.args[1])
+            b.sessions.clear()
             b.handle(employee, "Неизвестный Пользователь")
-            self.assertIn("ФИО нет в списке", show_menu.call_args.args[1])
+            self.assertIn("ФИО нет в списке", send_text.call_args.args[1])
             self.assertEqual(len(b.employee_registry.registered_rows()), 1)
             b.handle(employee, "иванов семен иванович")
-            self.assertIn("MAX ID: 100", show_menu.call_args.args[1])
+            self.assertIn("MAX ID: 100", send_text.call_args.args[1])
+            self.assertFalse(b.employee_registry.registration_pending("100", int(b.time.time())))
             self.assertFalse(b.is_allowed(employee))
             b.handle(employee, "/employees")
             upload.assert_not_called()
-            send_text.assert_called_once_with(employee, "Команда доступна администратору.")
+            send_text.assert_called_with(employee, "Команда доступна администратору.")
 
             b.handle(admin, "/employees")
             upload.assert_called_once()
@@ -592,7 +594,16 @@ class MaxBotTest(unittest.TestCase):
         def show_menu(_target, text, _buttons):
             shown.append(text)
 
-        with mock.patch.object(b, "show_menu", side_effect=show_menu):
+        def send_text(target, text, buttons):
+            show_menu(target, text, buttons)
+            return {}
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(b.employee_registry, "DATABASE", b.Path(temp) / "employees.sqlite3"),
+            mock.patch.object(b, "show_menu", side_effect=show_menu),
+            mock.patch.object(b, "send_text", side_effect=send_text),
+        ):
             with mock.patch.object(b, "ack_callback"):
                 with mock.patch.object(b, "start_job", side_effect=lambda *args: b.Job("j1", target, args[1], args[2], args[3], b.Path("out"))):
                     for i, payload in enumerate(sorted(payloads)):
