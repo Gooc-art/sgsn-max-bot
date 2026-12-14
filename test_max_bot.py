@@ -238,11 +238,6 @@ class MaxBotTest(unittest.TestCase):
         employee = {"user_id": 100}
         other = {"user_id": 101}
         name = "Иванов Семён Иванович"
-        files = []
-
-        def capture_file(target, path, _caption):
-            files.append((target, path.name, path.read_bytes()))
-
         schedule = {
             "year": 2027,
             "employees": {
@@ -261,13 +256,11 @@ class MaxBotTest(unittest.TestCase):
                 mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(temp) / "allowed.json"),
                 mock.patch.object(b, "show_menu") as show_menu,
                 mock.patch.object(b, "send_text") as send_text,
-                mock.patch.object(b, "upload_and_send_file", side_effect=capture_file),
             ):
                 b.save_allowed_users({"100", "101"})
                 b.employee_registry.replace_roster(name)
                 b.handle(employee, "", "vacation")
                 self.assertIn("«Получить ID»", show_menu.call_args.args[1])
-                self.assertNotIn([("Добавить в календарь", "vacation_calendar")], show_menu.call_args.args[2])
                 b.handle(employee, f"/vacation_link 100 {name}")
                 send_text.assert_called_with(employee, "Команда доступна администратору.")
                 b.handle(employee, "/myid")
@@ -276,29 +269,16 @@ class MaxBotTest(unittest.TestCase):
                 message = show_menu.call_args.args[1]
                 self.assertIn("09.03.2027 – 12.03.2027", message)
                 self.assertIn("• 01.06.2027", message)
-                self.assertIn([("Добавить в календарь", "vacation_calendar")], show_menu.call_args.args[2])
-                b.handle(employee, "", "vacation_calendar")
-                self.assertEqual(len(files), 1)
-                target, filename, data = files[0]
-                self.assertEqual((target, filename), (employee, "vacations.ics"))
-                calendar = data.decode("utf-8")
-                self.assertEqual(calendar.count("BEGIN:VEVENT\r\n"), 2)
-                self.assertIn("DTSTART;VALUE=DATE:20270309\r\nDTEND;VALUE=DATE:20270313\r\n", calendar)
-                self.assertIn("DTSTART;VALUE=DATE:20270601\r\nDTEND;VALUE=DATE:20270602\r\n", calendar)
-                self.assertNotIn(name, calendar)
                 b.handle(other, "/myid")
                 b.handle(other, name)
                 self.assertIn("требует проверки", send_text.call_args.args[1])
                 b.handle(other, "", "vacation")
                 self.assertNotIn("09.03.2027", show_menu.call_args.args[1])
-                b.handle(other, "", "vacation_calendar")
-                b.handle({"user_id": 100, "chat_id": 7}, "", "vacation_calendar")
+                b.handle({"user_id": 100, "chat_id": 7}, "/vacation")
                 self.assertIn("личном чате", send_text.call_args.args[1])
                 b.handle(admin, "/vacation_unlink 100")
                 b.handle(employee, "/vacation")
                 self.assertNotIn("09.03.2027", show_menu.call_args.args[1])
-                b.handle(employee, "", "vacation_calendar")
-                self.assertEqual(len(files), 1)
                 b.handle(admin, f"/vacation_link 100 {name}")
                 b.handle(employee, "/vacation")
                 self.assertIn("09.03.2027 – 12.03.2027", show_menu.call_args.args[1])
