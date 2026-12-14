@@ -35,18 +35,51 @@ def database():
     with closing(sqlite3.connect(DATABASE)) as connection, connection:
         connection.execute("CREATE TABLE IF NOT EXISTS registrations (user_id TEXT PRIMARY KEY, full_name TEXT NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS roster (full_name TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS vacation_links (user_id TEXT PRIMARY KEY, name_key TEXT NOT NULL UNIQUE)")
+        connection.execute("CREATE TABLE IF NOT EXISTS vacation_revocations (user_id TEXT PRIMARY KEY)")
         yield connection
 
 
+def roster_matches(connection: sqlite3.Connection, key: str) -> list[str]:
+    return [name for name, in connection.execute("SELECT full_name FROM roster") if name_key(name) == key]
+
+
+def has_other_registration(connection: sqlite3.Connection, user_id: str, key: str) -> bool:
+    return any(
+        name_key(name) == key
+        for name, in connection.execute("SELECT full_name FROM registrations WHERE user_id != ?", (user_id,))
+    )
+
+
+def write_registration(connection: sqlite3.Connection, user_id: str, name: str) -> None:
+    connection.execute(
+        "INSERT INTO registrations (user_id, full_name) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET full_name = excluded.full_name",
+        (user_id, name),
+    )
+
+
 def save_registration(user_id: str, text: str) -> str:
-    name = full_name(text)
+    key = name_key(full_name(text))
     with database() as connection:
-        connection.execute(
-            "INSERT INTO registrations (user_id, full_name) VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET full_name = excluded.full_name",
-            (user_id, name),
-        )
-    return name
+        connection.execute("BEGIN IMMEDIATE")
+        matches = roster_matches(connection, key)
+        if not matches:
+            if not connection.execute("SELECT 1 FROM roster LIMIT 1").fetchone():
+                raise ValueError("Список сотрудников пока не загружен. Обратитесь к администратору.")
+            raise ValueError("ФИО нет в списке сотрудников. Проверьте написание и пришлите полное ФИО ещё раз.")
+        if len(matches) > 1 or has_other_registration(connection, user_id, key):
+            raise ValueError("ФИО требует проверки. Обратитесь к администратору для привязки вашего MAX ID.")
+        if connection.execute(
+            "SELECT 1 FROM vacation_links WHERE (user_id = ? AND name_key != ?) OR (user_id != ? AND name_key = ?)",
+            (user_id, key, user_id, key),
+        ).fetchone():
+            raise ValueError("Для изменения подтверждённой привязки обратитесь к администратору.")
+        current = connection.execute("SELECT full_name FROM registrations WHERE user_id = ?", (user_id,)).fetchone()
+        if current and name_key(current[0]) != key and roster_matches(connection, name_key(current[0])):
+            raise ValueError("Для изменения зарегистрированного ФИО обратитесь к администратору.")
+        write_registration(connection, user_id, matches[0])
+    return matches[0]
 
 
 def replace_roster(text: str) -> int:

@@ -501,7 +501,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
         show_menu(target, "Пришлите актуальный список одним сообщением. Одно ФИО на строку. Список заменит предыдущий.", EMPLOYEE_CANCEL_BUTTONS)
     elif action in {"employee_id", "/myid"}:
         sess.employee_input = "name"
-        show_menu(target, "Напишите фамилию, имя и отчество, если оно есть. Бот сохранит ФИО вместе с вашим MAX ID для сверки списка сотрудников.", EMPLOYEE_CANCEL_BUTTONS)
+        show_menu(target, "Напишите фамилию, имя и отчество как в списке сотрудников. При совпадении бот сохранит ФИО вместе с вашим MAX ID.", EMPLOYEE_CANCEL_BUTTONS)
     elif action == "employee_cancel":
         sess.employee_input = ""
         if is_allowed(target):
@@ -516,7 +516,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
             else:
                 user_id = normalize_user_id(target["user_id"])
                 name = employee_registry.save_registration(user_id, text)
-                result = f"Данные сохранены.\nФИО: {name}\nВаш MAX ID: {user_id}"
+                result = f"Данные сохранены. ФИО совпало со списком.\nФИО: {name}\nВаш MAX ID: {user_id}"
         except ValueError as error:
             show_menu(target, str(error), EMPLOYEE_CANCEL_BUTTONS)
             return True

@@ -233,7 +233,7 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
 
-    def test_vacation_periods_require_an_admin_link_and_a_private_chat(self):
+    def test_vacation_periods_use_a_unique_roster_match_in_a_private_chat(self):
         admin = {"user_id": 42}
         employee = {"user_id": 100}
         other = {"user_id": 101}
@@ -258,25 +258,30 @@ class MaxBotTest(unittest.TestCase):
                 mock.patch.object(b, "send_text") as send_text,
             ):
                 b.save_allowed_users({"100", "101"})
-                b.employee_registry.save_registration("100", name)
-                b.employee_registry.save_registration("101", name)
+                b.employee_registry.replace_roster(name)
                 b.handle(employee, "", "vacation")
-                self.assertIn("ещё не привязал", show_menu.call_args.args[1])
+                self.assertIn("«Получить ID»", show_menu.call_args.args[1])
                 b.handle(employee, f"/vacation_link 100 {name}")
                 send_text.assert_called_with(employee, "Команда доступна администратору.")
-                b.handle(admin, f"/vacation_link 100 {name}")
-                self.assertIn("Привязка сохранена", send_text.call_args.args[1])
+                b.handle(employee, "/myid")
+                b.handle(employee, "иванов семен иванович")
                 b.handle(employee, "", "vacation")
                 message = show_menu.call_args.args[1]
                 self.assertIn("09.03.2027 – 12.03.2027", message)
                 self.assertIn("• 01.06.2027", message)
+                b.handle(other, "/myid")
+                b.handle(other, name)
+                self.assertIn("требует проверки", show_menu.call_args.args[1])
                 b.handle(other, "", "vacation")
                 self.assertNotIn("09.03.2027", show_menu.call_args.args[1])
                 b.handle({"user_id": 100, "chat_id": 7}, "/vacation")
                 self.assertIn("личном чате", send_text.call_args.args[1])
                 b.handle(admin, "/vacation_unlink 100")
                 b.handle(employee, "/vacation")
-                self.assertIn("ещё не привязал", show_menu.call_args.args[1])
+                self.assertNotIn("09.03.2027", show_menu.call_args.args[1])
+                b.handle(admin, f"/vacation_link 100 {name}")
+                b.handle(employee, "/vacation")
+                self.assertIn("09.03.2027 – 12.03.2027", show_menu.call_args.args[1])
 
     def test_consultant_routes_private_question_and_displays_answer(self):
         requests = queue.Queue()
@@ -337,19 +342,20 @@ class MaxBotTest(unittest.TestCase):
             mock.patch.object(b, "send_text") as send_text,
             mock.patch.object(b, "upload_and_send_file", side_effect=verify_export) as upload,
         ):
+            b.handle(admin, "/employee_roster")
+            b.handle(admin, "Иванов Семён Иванович\nПетров Пётр Петрович")
             b.handle(employee, "", "employee_id")
             self.assertIn("фамилию", show_menu.call_args.args[1])
             b.handle(employee, "Неизвестный Пользователь")
-            b.handle(employee, "/myid")
-            b.handle(employee, "Иванов Семён Иванович")
+            self.assertIn("ФИО нет в списке", show_menu.call_args.args[1])
+            self.assertEqual(len(b.employee_registry.registered_rows()), 1)
+            b.handle(employee, "иванов семен иванович")
             self.assertIn("MAX ID: 100", show_menu.call_args.args[1])
             self.assertFalse(b.is_allowed(employee))
             b.handle(employee, "/employees")
             upload.assert_not_called()
             send_text.assert_called_once_with(employee, "Команда доступна администратору.")
 
-            b.handle(admin, "/employee_roster")
-            b.handle(admin, "иванов семен иванович\nПетров Пётр Петрович")
             b.handle(admin, "/employees")
             upload.assert_called_once()
             rows = b.employee_registry.comparison_rows()
