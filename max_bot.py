@@ -24,6 +24,7 @@ import ditable
 import employee_registry
 import gigachat
 import google_sheets
+import vacation_schedule
 from sud_export import COURTS, write_xlsx
 
 
@@ -419,7 +420,48 @@ def main_buttons() -> list[list[tuple[str, str]]]:
         [("Административное производство", "administrative")],
         [("Онлайн консультант", "consultant")],
         [EMPLOYEE_ID_BUTTON],
+        [("График отпусков", "vacation")],
     ]
+
+
+def handle_vacation(target: dict, sess: Session, action: str) -> None:
+    if target.get("chat_id") and not target.get("_private_chat"):
+        send_text(target, "График отпусков доступен в личном чате с ботом.")
+        return
+    user_id = normalize_user_id(target["user_id"])
+    command, _, arguments = action.partition(" ")
+    if command in {"vacation", "/vacation"}:
+        sess.step = ""
+        sess.consultation = None
+        try:
+            text = vacation_schedule.employee_message(user_id)
+        except FileNotFoundError:
+            text = "График отпусков пока не загружен."
+        show_menu(target, text, [[("🏠 Главное меню", "main")]])
+        return
+    if not is_admin(user_id):
+        send_text(target, "Команда доступна администратору.")
+        return
+    recipient, _, name = arguments.strip().partition(" ")
+    if recipient == "me":
+        recipient = user_id
+    if not re.fullmatch(r"[0-9]+", recipient) or (command == "/vacation_link" and not name.strip()):
+        send_text(target, "Привязка: /vacation_link MAX_ID Фамилия Имя Отчество\nСвоя учётная запись: /vacation_link me Фамилия Имя Отчество\nОтвязка: /vacation_unlink MAX_ID")
+        return
+    if command == "/vacation_unlink":
+        if vacation_schedule.unlink_employee(recipient):
+            send_text(target, f"Привязка к графику отпусков удалена для MAX ID {recipient}.")
+        else:
+            send_text(target, "Такой привязки нет.")
+        return
+    try:
+        linked_name = vacation_schedule.link_employee(recipient, name)
+    except FileNotFoundError:
+        send_text(target, "График отпусков пока не загружен.")
+    except ValueError as error:
+        send_text(target, str(error))
+    else:
+        send_text(target, f"Привязка сохранена: {linked_name}, MAX ID {recipient}.")
 
 
 def handle_employee_registry(target: dict, sess: Session, text: str, payload: str, callback_id: str) -> bool:
@@ -734,6 +776,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if sess.step == "consultant":
             sess.step = ""
         show_menu(target, "Административное производство", administrative_buttons())
+    elif action.partition(" ")[0] in {"vacation", "/vacation", "/vacation_link", "/vacation_unlink"}:
+        handle_vacation(target, sess, action)
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()
         sess.court = None

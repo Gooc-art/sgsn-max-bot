@@ -227,11 +227,56 @@ class MaxBotTest(unittest.TestCase):
                         for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id"])
+        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation"])
         self.assertEqual(menus[1], ["month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_vacation_periods_require_an_admin_link_and_a_private_chat(self):
+        admin = {"user_id": 42}
+        employee = {"user_id": 100}
+        other = {"user_id": 101}
+        name = "Иванов Семён Иванович"
+        schedule = {
+            "year": 2027,
+            "employees": {
+                b.employee_registry.name_key(name): {
+                    "name": name,
+                    "periods": [["2027-03-09", "2027-03-12"], ["2027-06-01", "2027-06-01"]],
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = b.Path(temp) / "vacations.json"
+            path.write_text(json.dumps(schedule), encoding="utf-8")
+            with (
+                mock.patch.object(b.vacation_schedule, "SCHEDULE_FILE", path),
+                mock.patch.object(b.employee_registry, "DATABASE", b.Path(temp) / "employees.sqlite3"),
+                mock.patch.object(b, "ALLOWED_USERS_FILE", b.Path(temp) / "allowed.json"),
+                mock.patch.object(b, "show_menu") as show_menu,
+                mock.patch.object(b, "send_text") as send_text,
+            ):
+                b.save_allowed_users({"100", "101"})
+                b.employee_registry.save_registration("100", name)
+                b.employee_registry.save_registration("101", name)
+                b.handle(employee, "", "vacation")
+                self.assertIn("ещё не привязал", show_menu.call_args.args[1])
+                b.handle(employee, f"/vacation_link 100 {name}")
+                send_text.assert_called_with(employee, "Команда доступна администратору.")
+                b.handle(admin, f"/vacation_link 100 {name}")
+                self.assertIn("Привязка сохранена", send_text.call_args.args[1])
+                b.handle(employee, "", "vacation")
+                message = show_menu.call_args.args[1]
+                self.assertIn("09.03.2027 – 12.03.2027", message)
+                self.assertIn("• 01.06.2027", message)
+                b.handle(other, "", "vacation")
+                self.assertNotIn("09.03.2027", show_menu.call_args.args[1])
+                b.handle({"user_id": 100, "chat_id": 7}, "/vacation")
+                self.assertIn("личном чате", send_text.call_args.args[1])
+                b.handle(admin, "/vacation_unlink 100")
+                b.handle(employee, "/vacation")
+                self.assertIn("ещё не привязал", show_menu.call_args.args[1])
 
     def test_consultant_routes_private_question_and_displays_answer(self):
         requests = queue.Queue()
