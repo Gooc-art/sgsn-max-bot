@@ -464,14 +464,27 @@ def handle_vacation(target: dict, sess: Session, action: str) -> None:
         return
     user_id = normalize_user_id(target["user_id"])
     command, _, arguments = action.partition(" ")
-    if command in {"vacation", "/vacation"}:
+    if command in {"vacation", "/vacation", "vacation_calendar"}:
         sess.step = ""
         sess.consultation = None
         try:
-            text = vacation_schedule.employee_message(user_id)
+            text, periods = vacation_schedule.employee_schedule(user_id)
         except FileNotFoundError:
-            text = "График отпусков пока не загружен."
-        show_menu(target, text, [[("🏠 Главное меню", "main")]])
+            text, periods = "График отпусков пока не загружен.", []
+        if command == "vacation_calendar" and periods:
+            with tempfile.TemporaryDirectory() as output:
+                path = Path(output) / "vacations.ics"
+                path.write_bytes(vacation_schedule.calendar_ics(user_id, periods))
+                try:
+                    upload_and_send_file(target, path, "Откройте файл vacations.ics, чтобы добавить периоды отпуска в календарь.")
+                except Exception as error:
+                    print(f"Vacation calendar upload failed: {type(error).__name__}", file=sys.stderr)
+                    send_text(target, "Не удалось отправить файл. Попробуйте нажать «Добавить в календарь» ещё раз.")
+            return
+        buttons = [[("🏠 Главное меню", "main")]]
+        if periods:
+            buttons.insert(0, [("Добавить в календарь", "vacation_calendar")])
+        show_menu(target, text, buttons)
         return
     if not is_admin(user_id):
         send_text(target, "Команда доступна администратору.")
@@ -823,7 +836,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if sess.step == "consultant":
             sess.step = ""
         show_menu(target, "Административное производство", administrative_buttons())
-    elif action.partition(" ")[0] in {"vacation", "/vacation", "/vacation_link", "/vacation_unlink"}:
+    elif action.partition(" ")[0] in {"vacation", "/vacation", "vacation_calendar", "/vacation_link", "/vacation_unlink"}:
         handle_vacation(target, sess, action)
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()

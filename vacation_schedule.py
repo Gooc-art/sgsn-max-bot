@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 import employee_registry
 
@@ -67,19 +68,41 @@ def unlink_employee(user_id: str) -> bool:
         return True
 
 
-def employee_message(user_id: str) -> str:
+def employee_schedule(user_id: str) -> tuple[str, list[list[str]]]:
     schedule = load_schedule()
     with employee_registry.database() as connection:
         connection.execute("BEGIN")
         key = employee_key(connection, user_id)
     if key is None:
-        return "Нажмите «Получить ID» и введите ФИО как в списке сотрудников. Если данные уже сохранены, попросите администратора проверить привязку."
+        return "Нажмите «Получить ID» и введите ФИО как в списке сотрудников. Если данные уже сохранены, попросите администратора проверить привязку.", []
     employee = schedule["employees"].get(key)
     if employee is None or not employee["periods"]:
-        return f"В графике на {schedule['year']} год для вас пока нет дат отпуска."
+        return f"В графике на {schedule['year']} год для вас пока нет дат отпуска.", []
+    periods = sorted(employee["periods"])
     lines = [f"График отпусков на {schedule['year']} год", employee["name"], ""]
-    lines.extend(f"• {format_period(start, end)}" for start, end in sorted(employee["periods"]))
-    return "\n".join(lines)
+    lines.extend(f"• {format_period(start, end)}" for start, end in periods)
+    return "\n".join(lines), periods
+
+
+def calendar_ics(user_id: str, periods: list[list[str]]) -> bytes:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//SGSN YANAO//MAX Bot Vacation Calendar//RU", "CALSCALE:GREGORIAN"]
+    for start, end in periods:
+        uid = uuid5(NAMESPACE_URL, f"sgsn-max-bot/vacation/{user_id}/{start}")
+        first = date.fromisoformat(start).strftime("%Y%m%d")
+        # iCalendar all-day events end on the day after the last included date.
+        exclusive_end = (date.fromisoformat(end) + timedelta(days=1)).strftime("%Y%m%d")
+        lines.extend([
+            "BEGIN:VEVENT",
+            f"UID:{uid}@sgsn-max-bot",
+            f"DTSTAMP:{stamp}",
+            f"DTSTART;VALUE=DATE:{first}",
+            f"DTEND;VALUE=DATE:{exclusive_end}",
+            "SUMMARY:Отпуск",
+            "END:VEVENT",
+        ])
+    lines.append("END:VCALENDAR")
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
 
 
 def format_period(start: str, end: str) -> str:
