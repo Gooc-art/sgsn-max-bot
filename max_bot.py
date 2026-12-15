@@ -75,6 +75,7 @@ class PdfDocument:
     url: str
     owner: str
     pending: bool = False
+    compress: bool = False
 
 
 @dataclass
@@ -551,6 +552,15 @@ def pdf_attachment(file: dict) -> tuple[str, int]:
     return url, size
 
 
+def queue_pdf_job(target: dict, sess: Session, document: PdfDocument | PdfMerge, pages: list[int]) -> None:
+    document.pending = True
+    try:
+        pdf_queue.put_nowait((target, sess, document, pages))
+    except queue.Full:
+        document.pending = False
+        send_text(target, "Бот уже обрабатывает несколько файлов. Попробуйте чуть позже.")
+
+
 def handle_pdf_input(target: dict, sess: Session, text: str) -> None:
     if target.get("chat_id") and not target.get("_private_chat"):
         return
@@ -569,25 +579,25 @@ def handle_pdf_input(target: dict, sess: Session, text: str) -> None:
         except ValueError as exc:
             send_text(target, str(exc))
             return
-        sess.pdf_document = PdfDocument(url, owner)
-        send_text(target, "Напишите номера страниц, например 3–5, 12. Считайте с первой страницы PDF.")
+        sess.pdf_document = PdfDocument(url, owner, compress=sess.step == "pdf_compress")
+        if sess.pdf_document.compress:
+            queue_pdf_job(target, sess, sess.pdf_document, [])
+        else:
+            send_text(target, "Напишите номера страниц, например 3–5, 12. Считайте с первой страницы PDF.")
         return
-    if not document or document.owner != owner:
+    if not document or document.owner != owner or sess.step == "pdf_compress":
         send_text(target, "Сначала прикрепите PDF-файл.")
         return
     try:
         pages = pdf_pages.parse_selection(text)
-        document.pending = True
-        pdf_queue.put_nowait((target, sess, document, pages))
     except pdf_pages.PdfError as exc:
         send_text(target, str(exc))
-    except queue.Full:
-        document.pending = False
-        send_text(target, "Бот уже обрабатывает несколько файлов. Попробуйте чуть позже.")
+        return
+    queue_pdf_job(target, sess, document, pages)
 
 
 def pdf_tool_buttons() -> list[list[tuple[str, str]]]:
-    return [[("Вынуть листы из PDF", "pdf_extract")], [("Склеить PDF", "pdf_merge")], [("🏠 Главное меню", "main")]]
+    return [[("Вынуть листы из PDF", "pdf_extract")], [("Склеить PDF", "pdf_merge")], [("Сжать PDF", "pdf_compress")], [("🏠 Главное меню", "main")]]
 
 
 def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
@@ -598,12 +608,7 @@ def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
         send_text(target, "Подождите, бот готовит PDF.")
         return
     if action == "pdf_merge_run" and len(task.files) >= 2:
-        task.pending = True
-        try:
-            pdf_queue.put_nowait((target, sess, task, []))
-        except queue.Full:
-            task.pending = False
-            send_text(target, "Бот уже обрабатывает несколько файлов. Попробуйте чуть позже.")
+        queue_pdf_job(target, sess, task, [])
         return
     try:
         added = [pdf_attachment(file) for file in target.get("_files", [])]
@@ -622,6 +627,12 @@ def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
     else:
         text += "Пришлите ещё PDF. Нужно минимум два файла."
     show_menu(target, text, buttons)
+
+
+def pdf_size(bytes_count: int) -> str:
+    if bytes_count >= 1024 * 1024:
+        return f"{bytes_count / (1024 * 1024):.2f} МБ".replace(".", ",")
+    return f"{bytes_count / 1024:.1f} КБ".replace(".", ",")
 
 
 def pdf_worker() -> None:
@@ -652,11 +663,22 @@ def pdf_worker() -> None:
                                 safe_show_menu(target, "Работа с PDF", pdf_tool_buttons())
                 else:
                     source = Path(temp) / "source.pdf"
-                    result = Path(temp) / "selected-pages.pdf"
                     pdf_pages.download(document.url, source, TOKEN)
-                    pdf_pages.extract_pages(source, result, pages)
-                    if sess.pdf_document is document and is_allowed(target):
-                        upload_and_send_file(target, result, f"Готово. Страниц в файле — {len(pages)}.")
+                    if document.compress:
+                        result = Path(temp) / "compressed.pdf"
+                        smaller = pdf_pages.compress_file(source, result)
+                        if sess.pdf_document is document and is_allowed(target):
+                            original = pdf_size(source.stat().st_size)
+                            if smaller:
+                                reduced = pdf_size(result.stat().st_size)
+                                upload_and_send_file(target, result, f"Сжатая копия. Было {original}, стало {reduced}.")
+                            else:
+                                send_text(target, f"Сжатие не уменьшило размер. Исходный PDF — {original}.")
+                    else:
+                        result = Path(temp) / "selected-pages.pdf"
+                        pdf_pages.extract_pages(source, result, pages)
+                        if sess.pdf_document is document and is_allowed(target):
+                            upload_and_send_file(target, result, f"Готово. Страниц в файле — {len(pages)}.")
         except pdf_pages.PdfError as exc:
             error = str(exc)
         except Exception as exc:
@@ -1461,7 +1483,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
     if handle_employee_registry(target, sess, text, payload, callback_id):
         sess.poll_draft = None
-        if sess.step in {"pdf_extract", "pdf_merge", "case_lookup"}:
+        if sess.step in {"pdf_extract", "pdf_compress", "pdf_merge", "case_lookup"}:
             sess.step = ""
             sess.pdf_document = None
             sess.pdf_merge = None
@@ -1520,10 +1542,10 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
     sess.poll_draft = None
 
-    if sess.step == "pdf_extract" and not (payload or callback_id or text.startswith("/")):
-        handle_pdf_input(target, sess, text)
-        return
-    if sess.step == "pdf_extract":
+    if sess.step in {"pdf_extract", "pdf_compress"}:
+        if not (payload or callback_id or text.startswith("/")):
+            handle_pdf_input(target, sess, text)
+            return
         sess.step = ""
         sess.pdf_document = None
 
@@ -1573,7 +1595,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         show_case_watches(target, notice="Подписка отключена." if removed else "Этой подписки уже нет.")
     elif action.partition(" ")[0] in {"vacation", "/vacation", "/vacation_link", "/vacation_unlink"}:
         handle_vacation(target, sess, action)
-    elif action in {"pdf_tools", "pdf_extract", "pdf_merge"}:
+    elif action in {"pdf_tools", "pdf_extract", "pdf_merge", "pdf_compress"}:
         if target.get("chat_id") and not target.get("_private_chat"):
             send_text(target, "Откройте личный чат с ботом для работы с PDF.")
         elif action == "pdf_tools":
@@ -1586,9 +1608,12 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             sess.pdf_merge = PdfMerge(normalize_user_id(target["user_id"]))
             show_menu(target, "Пришлите от двух до десяти PDF в нужном порядке. Общий размер — до 64 МБ.", [nav_buttons("pdf_tools")])
         else:
-            sess.step = "pdf_extract"
+            sess.step = action
             sess.consultation = None
-            show_menu(target, "Пришлите один PDF-файл размером до 64 МБ.", [nav_buttons("pdf_tools")])
+            text = "Пришлите один PDF-файл размером до 64 МБ."
+            if action == "pdf_compress":
+                text += " Бот уменьшит размер изображений внутри PDF."
+            show_menu(target, text, [nav_buttons("pdf_tools")])
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()
         sess.court = None

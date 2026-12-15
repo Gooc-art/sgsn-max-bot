@@ -603,6 +603,43 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(merged, [(target, "".join(urls).encode())])
         self.assertIsNone(b.sessions["84"].pdf_merge)
 
+    def test_pdf_compression_returns_only_a_smaller_copy(self):
+        target = {"user_id": 42}
+        file = {"filename": "scan.pdf", "payload": {"url": "https://fu.oneme.ru/scan.pdf"}, "size": 4096}
+        pending = queue.Queue()
+
+        def compress(source, result):
+            self.assertEqual(source.stat().st_size, 4096)
+            if compresses:
+                result.write_bytes(bytes(1024))
+            return compresses
+
+        with (
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "send_text") as reply,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "pdf_queue", pending),
+            mock.patch.object(b.pdf_pages, "download", side_effect=lambda _url, path, _token: path.write_bytes(bytes(4096))),
+            mock.patch.object(b.pdf_pages, "compress_file", side_effect=compress),
+            mock.patch.object(b, "upload_and_send_file") as upload,
+        ):
+            b.handle(target, "", "pdf_tools", "pdf-tools")
+            self.assertIn([("Сжать PDF", "pdf_compress")], menu.call_args.args[2])
+            b.handle(target, "", "pdf_compress", "compress")
+            self.assertIn("один PDF-файл", menu.call_args.args[1])
+            for compresses in (True, False):
+                b.handle({**target, "_files": [file]}, "")
+                job = pending.get_nowait()
+                with mock.patch.object(pending, "get", side_effect=[job, KeyboardInterrupt]):
+                    with self.assertRaises(KeyboardInterrupt):
+                        b.pdf_worker()
+
+        upload.assert_called_once()
+        self.assertEqual(b.target_params(upload.call_args.args[0]), {"user_id": 42})
+        self.assertEqual(upload.call_args.args[1].name, "compressed.pdf")
+        self.assertIn("Было 4,0 КБ, стало 1,0 КБ", upload.call_args.args[2])
+        self.assertIn("Исходный PDF — 4,0 КБ", reply.call_args.args[1])
+
     def test_vacation_periods_use_a_unique_roster_match_in_a_private_chat(self):
         admin = {"user_id": 42}
         employee = {"user_id": 100}

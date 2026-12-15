@@ -106,14 +106,32 @@ def merge_files(sources: list[Path], destination: Path, deadline: float | None =
         raise PdfError("Готовый PDF больше 64 МБ. Попробуйте выбрать меньше страниц или файлов.")
 
 
-def extract_pages(source: Path, destination: Path, pages: list[int]) -> None:
-    deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
+def page_count(source: Path, deadline: float) -> int:
     info = run_pdf(deadline, "pdfinfo", str(source))
     count = re.search(r"^Pages:\s+(\d+)\s*$", info, re.MULTILINE)
     if not count:
         raise PdfError("Не удалось определить количество страниц PDF.")
-    if max(pages) > int(count[1]):
-        raise PdfError(f"В PDF всего {count[1]} стр. Укажите номера в этом диапазоне.")
+    return int(count[1])
+
+
+def compress_file(source: Path, destination: Path) -> bool:
+    deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
+    pages = page_count(source, deadline)
+    run_pdf(
+        deadline, "gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dPDFSTOPONERROR",
+        "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/ebook", "-dAutoRotatePages=/None",
+        f"-sOutputFile={destination}", "-f", str(source),
+    )
+    if page_count(destination, deadline) != pages:
+        raise PdfError("Не удалось сжать PDF с сохранением всех страниц.")
+    return destination.stat().st_size < source.stat().st_size
+
+
+def extract_pages(source: Path, destination: Path, pages: list[int]) -> None:
+    deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
+    count = page_count(source, deadline)
+    if max(pages) > count:
+        raise PdfError(f"В PDF всего {count} стр. Укажите номера в этом диапазоне.")
 
     files = []
     total = 0
