@@ -227,11 +227,45 @@ class MaxBotTest(unittest.TestCase):
                         for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation"])
+        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_extract"])
         self.assertEqual(menus[1], ["month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_pdf_button_accepts_max_upload_and_queues_pages_in_requested_order(self):
+        attachment = {
+            "type": "file",
+            "payload": {"url": "https://fu.oneme.ru/document.pdf", "token": "file-token"},
+            "filename": "Документ.PDF",
+            "size": 1024,
+        }
+        message = {
+            "sender": {"user_id": 42},
+            "recipient": {"chat_id": 84, "chat_type": "dialog"},
+            "body": {"attachments": [attachment]},
+        }
+        target = {"chat_id": 84, "user_id": 42, "_private_chat": True}
+        pending = queue.Queue()
+        with (
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "send_text") as reply,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "pdf_queue", pending),
+        ):
+            b.handle(target, "", "pdf_extract", "pdf-1")
+            self.assertIn("Пришлите один PDF-файл", menu.call_args.args[1])
+            b.handle(*b.extract_event({"update_type": "message_created", "message": message}))
+            self.assertIn("3–5, 12", reply.call_args.args[1])
+            b.handle(target, "0")
+            self.assertIn("начинается с 1", reply.call_args.args[1])
+            self.assertTrue(pending.empty())
+            b.handle(target, "7, 3–5, 4")
+        recipient, session, document, pages = pending.get_nowait()
+        self.assertEqual(b.target_params(recipient), {"chat_id": 84})
+        self.assertIs(session.pdf_document, document)
+        self.assertEqual(document.url, attachment["payload"]["url"])
+        self.assertEqual(pages, [7, 3, 4, 5])
 
     def test_vacation_periods_use_a_unique_roster_match_in_a_private_chat(self):
         admin = {"user_id": 42}
@@ -940,7 +974,8 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 4)
+        self.assertEqual(thread_cls.call_count, 5)
+        thread_cls.assert_any_call(target=b.pdf_worker, daemon=True)
         thread_cls.assert_any_call(target=b.vacation_reminder_worker, daemon=True)
 
     def test_vacation_reminder_sends_to_approved_employee_once_and_retries(self):

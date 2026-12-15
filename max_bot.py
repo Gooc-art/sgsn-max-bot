@@ -25,6 +25,7 @@ import ditable
 import employee_registry
 import gigachat
 import google_sheets
+import pdf_pages
 import vacation_schedule
 from sud_export import COURTS, write_xlsx
 
@@ -52,6 +53,13 @@ class Consultation:
 
 
 @dataclass
+class PdfDocument:
+    url: str
+    owner: str
+    pending: bool = False
+
+
+@dataclass
 class Session:
     step: str = ""
     prev_step: str = ""
@@ -62,6 +70,7 @@ class Session:
     menu_message_id: str | None = None
     consultation: Consultation | None = None
     employee_input: str = ""
+    pdf_document: PdfDocument | None = None
 
 
 @dataclass
@@ -82,6 +91,7 @@ sessions: dict[str, Session] = {}
 jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
 consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
+pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument, list[int]]] = queue.Queue(maxsize=4)
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("Получить ID", "employee_id")
 EMPLOYEE_CANCEL_BUTTONS = [[("Отмена", "employee_cancel")]]
@@ -449,12 +459,83 @@ def upload_and_send_file(target: dict, path: Path, caption: str) -> None:
                 raise
 
 
+def handle_pdf_input(target: dict, sess: Session, text: str) -> None:
+    if target.get("chat_id") and not target.get("_private_chat"):
+        return
+    owner = normalize_user_id(target["user_id"])
+    document = sess.pdf_document
+    if document and document.owner == owner and document.pending:
+        send_text(target, "Подождите, бот готовит PDF.")
+        return
+    files = target.get("_files", [])
+    if files:
+        file = files[0]
+        filename = file.get("filename")
+        if len(files) != 1 or not isinstance(filename, str) or not filename.lower().endswith(".pdf"):
+            send_text(target, "Пришлите один файл с расширением .pdf.")
+            return
+        size = file.get("size")
+        if isinstance(size, int) and size > pdf_pages.MAX_BYTES:
+            send_text(target, "PDF больше 64 МБ. Пришлите файл меньшего размера.")
+            return
+        payload = file.get("payload")
+        url = payload.get("url") if isinstance(payload, dict) else None
+        if not isinstance(url, str) or not url:
+            send_text(target, "Не удалось открыть вложение. Пришлите PDF ещё раз.")
+            return
+        sess.pdf_document = PdfDocument(url, owner)
+        send_text(target, "Напишите номера страниц, например 3–5, 12. Считайте с первой страницы PDF.")
+        return
+    if not document or document.owner != owner:
+        send_text(target, "Сначала прикрепите PDF-файл.")
+        return
+    try:
+        pages = pdf_pages.parse_selection(text)
+        document.pending = True
+        pdf_queue.put_nowait((target, sess, document, pages))
+    except pdf_pages.PdfError as exc:
+        send_text(target, str(exc))
+    except queue.Full:
+        document.pending = False
+        send_text(target, "Бот уже обрабатывает несколько файлов. Попробуйте чуть позже.")
+
+
+def pdf_worker() -> None:
+    while True:
+        target, sess, document, pages = pdf_queue.get()
+        error = ""
+        try:
+            if sess.pdf_document is not document or not is_allowed(target):
+                continue
+            with tempfile.TemporaryDirectory(prefix="sgsn-pdf-") as temp:
+                source = Path(temp) / "source.pdf"
+                result = Path(temp) / "selected-pages.pdf"
+                pdf_pages.download(document.url, source, TOKEN)
+                pdf_pages.extract_pages(source, result, pages)
+                if sess.pdf_document is document and is_allowed(target):
+                    upload_and_send_file(target, result, f"Готово. Страниц в файле — {len(pages)}.")
+        except pdf_pages.PdfError as exc:
+            error = str(exc)
+        except Exception as exc:
+            print(f"PDF processing error: {type(exc).__name__}", file=sys.stderr)
+            error = "Не удалось подготовить PDF. Пришлите файл ещё раз или повторите попытку позже."
+        finally:
+            document.pending = False
+            pdf_queue.task_done()
+        if error and sess.pdf_document is document and is_allowed(target):
+            try:
+                send_text(target, error)
+            except Exception as exc:
+                print(f"PDF reply error: {type(exc).__name__}", file=sys.stderr)
+
+
 def main_buttons() -> list[list[tuple[str, str]]]:
     return [
         [("Административное производство", "administrative")],
         [("Онлайн консультант", "consultant")],
         [EMPLOYEE_ID_BUTTON],
         [("График отпусков", "vacation")],
+        [("Вынуть листы из PDF", "pdf_extract")],
     ]
 
 
@@ -771,11 +852,17 @@ def extract_event(update: dict) -> tuple[dict, str, str, str, str]:
         target["user_id"] = user_id
     contact = message.get("contact") or body.get("contact") or update.get("contact")
     attachments = body.get("attachments")
-    if not contact and isinstance(attachments, list):
+    if isinstance(attachments, list):
+        files = []
         for attachment in attachments:
-            if isinstance(attachment, dict) and attachment.get("type") == "contact":
+            if not isinstance(attachment, dict):
+                continue
+            if not contact and attachment.get("type") == "contact":
                 contact = attachment.get("payload")
-                break
+            if not (payload or callback_id) and attachment.get("type") == "file":
+                files.append(attachment)
+        if files:
+            target["_files"] = files
     if isinstance(contact, dict):
         target["_contact"] = contact
     return target, text.strip(), payload.strip(), callback_id, str(source_message_id).strip()
@@ -800,6 +887,9 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if handle_access_decision(target, action, callback_id, source_message_id):
         return
     if handle_employee_registry(target, sess, text, payload, callback_id):
+        if sess.step == "pdf_extract":
+            sess.step = ""
+            sess.pdf_document = None
         return
     if not is_allowed(target):
         request_access(target)
@@ -813,6 +903,13 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         safe_ack_callback(callback_id)
         acked = True
 
+    if sess.step == "pdf_extract" and not (payload or callback_id or text.startswith("/")):
+        handle_pdf_input(target, sess, text)
+        return
+    if sess.step == "pdf_extract":
+        sess.step = ""
+        sess.pdf_document = None
+
     if action in {"/start", "start", "Старт", "main"}:
         sess.step = ""
         sess.consultation = None
@@ -825,6 +922,13 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         show_menu(target, "Административное производство", administrative_buttons())
     elif action.partition(" ")[0] in {"vacation", "/vacation", "/vacation_link", "/vacation_unlink"}:
         handle_vacation(target, sess, action)
+    elif action == "pdf_extract":
+        if target.get("chat_id") and not target.get("_private_chat"):
+            send_text(target, "Откройте личный чат с ботом, чтобы разделить PDF.")
+        else:
+            sess.step = "pdf_extract"
+            sess.consultation = None
+            show_menu(target, "Пришлите один PDF-файл размером до 64 МБ.", [[("🏠 Главное меню", "main")]])
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()
         sess.court = None
@@ -955,6 +1059,7 @@ def main() -> int:
         threading.Thread(target=worker, daemon=True).start()
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
+    threading.Thread(target=pdf_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if ditable.enabled():
         threading.Thread(target=ditable.sync_forever, daemon=True).start()
