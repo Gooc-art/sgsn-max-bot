@@ -46,6 +46,12 @@ ACCESS_ADMIN_USER_IDS = {
     if item.strip()
 }
 ALLOWED_USERS_FILE = Path(os.environ.get("SGSN_ALLOWED_USERS_FILE", "~/.config/sgsn-max-bot/allowed-users.json")).expanduser()
+ADMINISTRATIVE_USERS_FILE = Path("~/.config/sgsn-max-bot/administrative-user-ids").expanduser()
+ADMINISTRATIVE_BUTTON = ("Административное производство", "administrative")
+ADMINISTRATIVE_ACTIONS = {
+    "administrative", "/month", "month", "/week", "week", "/period", "period",
+    "period_current", "period_custom", "choose_court", "run_confirm", "/status", "status", "cancel", "/weekly_here",
+}
 POLL_ADMINS_FILE = Path("~/.config/sgsn-max-bot/poll-admin-user-ids").expanduser()
 POLL_MENU_BUTTONS = [[("К опросам", "polls"), ("🏠 Главное меню", "main")]]
 
@@ -166,13 +172,15 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
     }
 
 
-def contact_keyboard(show_polls: bool = False) -> dict:
+def contact_keyboard(show_polls: bool = False, show_administrative: bool = False) -> dict:
     buttons = [
         [{"type": "request_contact", "text": "📱 Поделиться контактом"}],
         [{"type": "callback", "text": EMPLOYEE_ID_BUTTON[0], "payload": EMPLOYEE_ID_BUTTON[1]}],
     ]
     if show_polls:
         buttons.append([{"type": "callback", "text": "Опросы", "payload": "polls"}])
+    if show_administrative:
+        buttons.append([{"type": "callback", "text": ADMINISTRATIVE_BUTTON[0], "payload": ADMINISTRATIVE_BUTTON[1]}])
     return {
         "type": "inline_keyboard",
         "payload": {"buttons": buttons},
@@ -200,12 +208,16 @@ def send_text(target: dict, text: str, buttons: list[list[tuple[str, str]]] | No
 
 def send_contact_request(target: dict) -> None:
     show_polls = normalize_user_id(target.get("user_id")) in poll_admin_ids()
+    show_administrative = can_access_administrative(target)
+    text = "Доступ закрыт. Нажмите кнопку и поделитесь контактом, заявка уйдет администратору."
+    if show_administrative:
+        text = "Административное производство доступно. Для доступа к другим разделам поделитесь контактом."
     body = {
-        "text": "Доступ закрыт. Нажмите кнопку и поделитесь контактом, заявка уйдет администратору.",
-        "attachments": [contact_keyboard(show_polls)],
+        "text": text,
+        "attachments": [contact_keyboard(show_polls, show_administrative)],
     }
     response = request("POST", "/messages", target_params(target), body)
-    if show_polls:
+    if show_polls or show_administrative:
         sessions.setdefault(session_key(target), Session()).menu_message_id = message_id(response)
     time.sleep(0.55)
 
@@ -336,6 +348,20 @@ def is_allowed(target: dict) -> bool:
     return bool(user_id) and (is_admin(user_id) or normalize_user_id(user_id) in load_allowed_users())
 
 
+def read_user_ids(path: Path) -> set[str]:
+    try:
+        ids = path.read_text(encoding="utf-8").split()
+    except (OSError, UnicodeError):
+        return set()
+    return {user_id for user_id in ids if re.fullmatch(r"[1-9][0-9]{0,18}", user_id)}
+
+
+def can_access_administrative(target: dict, *, allow_group: bool = False) -> bool:
+    if not allow_group and target.get("chat_id") and not target.get("_private_chat"):
+        return False
+    return normalize_user_id(target.get("user_id")) in read_user_ids(ADMINISTRATIVE_USERS_FILE)
+
+
 def send_due_vacation_reminders(now: datetime) -> None:
     if now.hour < 9:
         return
@@ -426,7 +452,8 @@ def handle_access_decision(target: dict, action: str, callback_id: str, source_m
     text = f"Пользователь {user_id} {'разрешен' if allowed else 'отклонен'}."
     try:
         if allowed:
-            show_menu({"user_id": user_id}, f"Доступ разрешен.\n\n{EMPLOYEE_ID_HINT}", main_buttons())
+            recipient = {"user_id": user_id}
+            show_menu(recipient, f"Доступ разрешен.\n\n{EMPLOYEE_ID_HINT}", main_buttons(recipient))
         else:
             send_text({"user_id": user_id}, "Доступ отклонен администратором.")
     except Exception as error:
@@ -553,11 +580,7 @@ def poll_vote_buttons(poll_id: str, options: list[str]) -> list[list[tuple[str, 
 
 
 def poll_admin_ids() -> set[str]:
-    try:
-        ids = POLL_ADMINS_FILE.read_text(encoding="utf-8").split()
-    except FileNotFoundError:
-        return set()
-    return {user_id for user_id in ids if re.fullmatch(r"[1-9][0-9]{0,18}", user_id)}
+    return read_user_ids(POLL_ADMINS_FILE)
 
 
 def poll_recipients() -> tuple[dict[str, str], str]:
@@ -763,15 +786,17 @@ def handle_poll_menu(target: dict, sess: Session, action: str, text: str) -> Non
         show_menu(target, preview, [[("Опубликовать и оповестить", f"poll_publish:{draft.id}")]] + POLL_MENU_BUTTONS)
 
 
-def main_buttons() -> list[list[tuple[str, str]]]:
-    return [
-        [("Административное производство", "administrative")],
+def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
+    buttons = [
         [("Онлайн консультант", "consultant")],
         [EMPLOYEE_ID_BUTTON],
         [("График отпусков", "vacation")],
         [("Вынуть листы из PDF", "pdf_extract")],
         [("Опросы", "polls")],
     ]
+    if can_access_administrative(target):
+        buttons.insert(0, [ADMINISTRATIVE_BUTTON])
+    return buttons
 
 
 def handle_vacation(target: dict, sess: Session, action: str) -> None:
@@ -866,7 +891,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
         sess.employee_input = ""
         employee_registry.cancel_registration(user_id)
         if is_allowed(target):
-            show_menu(target, "Ввод отменён.", main_buttons())
+            show_menu(target, "Ввод отменён.", main_buttons(target))
         else:
             send_contact_request(target)
     elif sess.employee_input == "roster":
@@ -876,14 +901,19 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
             show_menu(target, str(error), EMPLOYEE_CANCEL_BUTTONS)
             return True
         sess.employee_input = ""
-        show_menu(target, f"Список сохранён. Записей: {count}. Таблица сверки: /employees", main_buttons())
+        show_menu(target, f"Список сохранён. Записей: {count}. Таблица сверки: /employees", main_buttons(target))
     else:
         try:
             name = employee_registry.save_registration(user_id, text)
         except ValueError as error:
             sess.menu_message_id = message_id(send_text(target, str(error), EMPLOYEE_CANCEL_BUTTONS))
             return True
-        buttons = main_buttons() if is_allowed(target) else [[EMPLOYEE_ID_BUTTON], [("Опросы", "polls")]]
+        if is_allowed(target):
+            buttons = main_buttons(target)
+        else:
+            buttons = [[EMPLOYEE_ID_BUTTON], [("Опросы", "polls")]]
+            if can_access_administrative(target):
+                buttons.insert(0, [ADMINISTRATIVE_BUTTON])
         result = f"Данные сохранены. ФИО совпало со списком.\nФИО: {name}\nВаш MAX ID: {user_id}"
         sess.menu_message_id = message_id(send_text(target, result, buttons))
     return True
@@ -1003,6 +1033,9 @@ def worker() -> None:
         job = job_queue.get()
         job.status = "running"
         try:
+            if not can_access_administrative(job.target):
+                job.status = "cancelled"
+                continue
             cmd = [
                 sys.executable,
                 "sud_export.py",
@@ -1021,6 +1054,9 @@ def worker() -> None:
             result = subprocess.run(cmd, text=True, capture_output=True, timeout=EXPORT_TIMEOUT_SECONDS)
             if result.returncode not in (0, 2):
                 raise RuntimeError((result.stderr or result.stdout).strip())
+            if not can_access_administrative(job.target):
+                job.status = "cancelled"
+                continue
             match = re.search(r"rows=(\d+)", result.stdout)
             job.rows = int(match.group(1)) if match else rows_count(job.outdir / "report.csv")
             job.status = "done"
@@ -1046,6 +1082,9 @@ def worker() -> None:
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)
+            if not can_access_administrative(job.target):
+                job.status = "cancelled"
+                continue
             safe_show_menu(job.target, f"Выгрузка не завершилась: {job.error[:1000]}", [[("Статус выгрузки", "status")], [("Главное меню", "main")]])
             log = job.outdir / "run_log.csv"
             if log.exists():
@@ -1153,7 +1192,12 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     }:
         poll_action = payload
     poll_input = sess.poll_draft and not (payload or callback_id or text.startswith("/"))
-    if not (poll_action or poll_input) and not is_allowed(target):
+    administrative_input = sess.step in {"from", "to"} and not (payload or callback_id or text.startswith("/"))
+    administrative_request = action in ADMINISTRATIVE_ACTIONS or action.startswith("court:") or administrative_input
+    administrative_allowed = False
+    if administrative_request or action == "/cancel":
+        administrative_allowed = can_access_administrative(target, allow_group=action == "/weekly_here")
+    if not (poll_action or poll_input or administrative_request or administrative_allowed) and not is_allowed(target):
         sess.poll_draft = None
         request_access(target)
         return
@@ -1165,6 +1209,18 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if callback_id:
         safe_ack_callback(callback_id)
         acked = True
+
+    if administrative_request and not administrative_allowed:
+        text = "Раздел «Административное производство» доступен сотрудникам с разрешением в личном чате с ботом."
+        if is_allowed(target):
+            sess.step = ""
+            sess.consultation = None
+            sess.pdf_document = None
+            sess.poll_draft = None
+            show_menu(target, text, main_buttons(target))
+        else:
+            send_text(target, text)
+        return
 
     if poll_action or poll_input:
         sess.step = ""
@@ -1186,7 +1242,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.consultation = None
         if not callback_id:
             sess.menu_message_id = None
-        show_menu(target, "Бот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons())
+        show_menu(target, "Бот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons(target))
     elif action == "administrative":
         if sess.step == "consultant":
             sess.step = ""
@@ -1240,13 +1296,14 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             show_menu(target, "Напишите вопрос. Бот отправит его в GigaChat.", CONSULTATION_BUTTONS)
     elif action == "/weekly_here":
         if save_weekly_chat(target):
-            show_menu(target, "Получатель сохранен для воскресных уведомлений по СГСН.", main_buttons())
+            show_menu(target, "Получатель сохранен для воскресных уведомлений по СГСН.", main_buttons(target))
         else:
-            show_menu(target, "Не удалось определить получателя уведомлений.", main_buttons())
+            show_menu(target, "Не удалось определить получателя уведомлений.", main_buttons(target))
     elif action in {"cancel", "/cancel"}:
         sess.step = ""
         sess.consultation = None
-        show_menu(target, "Отменено.", administrative_buttons())
+        buttons = administrative_buttons() if administrative_allowed else main_buttons(target)
+        show_menu(target, "Отменено.", buttons)
     elif action == "choose_court":
         sess.step = "period_court"
         show_menu(target, "Выберите суд.", court_buttons("court"))
@@ -1275,7 +1332,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     elif sess.step == "consultant" and sess.consultation is not None:
         if not (payload or callback_id or text.startswith("/")):
             ask_consultant(target, sess.consultation, text)
-    elif sess.step == "from":
+    elif administrative_input and sess.step == "from":
         parsed = parse_ru_date(text)
         if not parsed:
             show_menu(target, "Не понял дату. Введите в формате ДД.ММ.ГГГГ, например 29.07.2026.", [nav_buttons("period")])
@@ -1283,7 +1340,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.date_from = parsed
         sess.step = "to"
         show_menu(target, "Введите дату окончания в формате ДД.ММ.ГГГГ.", [nav_buttons("period")])
-    elif sess.step == "to":
+    elif administrative_input and sess.step == "to":
         parsed = parse_ru_date(text)
         if not parsed:
             show_menu(target, "Не понял дату. Введите в формате ДД.ММ.ГГГГ, например 29.07.2026.", [nav_buttons("period")])
@@ -1295,7 +1352,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.step = "period_court"
         show_menu(target, "Выберите суд.", court_buttons("court"))
     else:
-        show_menu(target, "Выберите действие.", main_buttons())
+        show_menu(target, "Выберите действие.", main_buttons(target))
     if callback_id and not acked:
         safe_ack_callback(callback_id)
 

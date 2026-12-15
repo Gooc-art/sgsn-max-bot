@@ -14,6 +14,13 @@ class MaxBotTest(unittest.TestCase):
         b.processed_callbacks.clear()
         b.ACCESS_ADMIN_USER_IDS = {"42", "23325864"}
         b.sessions.clear()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        access_file = b.Path(temp.name) / "administrative-user-ids"
+        access_file.write_text("42\n", encoding="utf-8")
+        access_patch = mock.patch.object(b, "ADMINISTRATIVE_USERS_FILE", access_file)
+        access_patch.start()
+        self.addCleanup(access_patch.stop)
 
     def test_last_full_week(self):
         self.assertEqual(b.last_full_week(dt.date(2026, 7, 29)), (dt.date(2026, 7, 20), dt.date(2026, 7, 26)))
@@ -93,7 +100,7 @@ class MaxBotTest(unittest.TestCase):
                 self.assertEqual(shown[0][0], {"user_id": "100"})
                 self.assertIn("Доступ разрешен", shown[0][1])
                 self.assertIn("«Получить ID»", shown[0][1])
-                self.assertEqual(shown[0][2], b.main_buttons())
+                self.assertEqual(shown[0][2], b.main_buttons({"user_id": 100}))
                 self.assertEqual(requests, [("DELETE", "/messages", {"message_id": "admin-message-1"}, None)])
 
                 shown.clear()
@@ -198,7 +205,7 @@ class MaxBotTest(unittest.TestCase):
 
         with mock.patch.object(b, "request", side_effect=fake_request):
             with mock.patch.object(b.time, "sleep"):
-                b.show_menu({"user_id": 42}, "Меню", b.main_buttons())
+                b.show_menu({"user_id": 42}, "Меню", b.main_buttons({"user_id": 42}))
 
         self.assertEqual(calls[0], ("PUT", "/messages", {"message_id": "old"}))
         self.assertEqual(calls[1][0:2], ("POST", "/messages"))
@@ -232,6 +239,53 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_administrative_access_is_independent_and_denies_groups_and_old_buttons(self):
+        b.ADMINISTRATIVE_USERS_FILE.write_text("42\n81\n", encoding="utf-8")
+        production_only = {"user_id": 81}
+        general_only = {"user_id": 82}
+        admin_group = {"user_id": 42, "chat_id": 200}
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "start_job") as start_job,
+            mock.patch.object(b, "save_weekly_chat") as save_weekly_chat,
+            mock.patch.object(b, "request", return_value={"message": {"body": {"mid": "access-menu"}}}) as request,
+            mock.patch.object(b.time, "sleep"),
+        ):
+            root = b.Path(temp)
+            with (
+                mock.patch.object(b, "ALLOWED_USERS_FILE", root / "allowed.json"),
+                mock.patch.object(b.employee_registry, "DATABASE", root / "employees.sqlite3"),
+            ):
+                b.save_allowed_users({"82"})
+                self.assertFalse(b.is_allowed(production_only))
+                b.handle(production_only, "/start")
+                keyboard = request.call_args.args[3]["attachments"][0]["payload"]["buttons"]
+                self.assertEqual(keyboard[-1][0]["payload"], "administrative")
+                b.handle(production_only, "", "administrative", "entry", "access-menu")
+                self.assertEqual(menu.call_args.args[2], b.administrative_buttons())
+                b.handle(production_only, "", "period_custom", "custom", "access-menu")
+                b.handle(production_only, "01.12.2026")
+                self.assertEqual(b.sessions["81"].step, "to")
+
+                b.handle(general_only, "/start")
+                self.assertNotIn([b.ADMINISTRATIVE_BUTTON], menu.call_args.args[2])
+                for action in ("administrative", "/month", "/week", "/period", "/status", "/weekly_here", "court:all", "run_confirm"):
+                    with self.subTest(action=action):
+                        b.handle(general_only, "", action, f"denied-{action}", "old-menu")
+                        self.assertIn("сотрудникам с разрешением", menu.call_args.args[1])
+                        self.assertNotIn([b.ADMINISTRATIVE_BUTTON], menu.call_args.args[2])
+                b.sessions["82"].step = "from"
+                b.handle(general_only, "01.12.2026")
+                self.assertIsNone(b.sessions["82"].date_from)
+
+                b.handle(admin_group, "/month")
+                self.assertIn("в личном чате", menu.call_args.args[1])
+                self.assertNotIn([b.ADMINISTRATIVE_BUTTON], menu.call_args.args[2])
+                start_job.assert_not_called()
+                save_weekly_chat.assert_not_called()
 
     def test_poll_publish_sends_to_the_audience_and_accepts_one_vote_from_notification(self):
         creator = {"user_id": 81}
@@ -720,7 +774,7 @@ class MaxBotTest(unittest.TestCase):
         b.sessions["42"] = b.Session(date_from=dt.date(2026, 7, 20), date_to=dt.date(2026, 7, 26))
         payloads = {
             payload
-            for keyboard_rows in (b.main_buttons(), b.administrative_buttons(), b.period_buttons(), b.court_buttons("court"), b.confirm_buttons())
+            for keyboard_rows in (b.main_buttons(target), b.administrative_buttons(), b.period_buttons(), b.court_buttons("court"), b.confirm_buttons())
             for row in keyboard_rows
             for _, payload in row
         }
