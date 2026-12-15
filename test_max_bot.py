@@ -234,8 +234,8 @@ class MaxBotTest(unittest.TestCase):
                         for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_extract", "polls"])
-        self.assertEqual(menus[1], ["case_lookup", "period_current", "month", "period", "status", "cancel", "main"])
+        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_tools", "polls"])
+        self.assertEqual(menus[1], ["case_lookup", "case_watches", "period_current", "month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
@@ -412,6 +412,30 @@ class MaxBotTest(unittest.TestCase):
             self.assertEqual(card, {"type": "link", "text": "Открыть карточку", "url": link})
             self.assertIsNone(b.sessions["42"].case_lookup)
 
+    def test_case_watch_button_requires_an_authorized_card_and_supports_unsubscribe(self):
+        target = {"user_id": 42}
+        host = "noyabrsky--ynao.sudrf.ru"
+        case_url = f"https://{host}/modules.php?name=sud_delo&name_op=case&case_id=17"
+        sess = b.Session(step="case_lookup", case_choices={"sample": ("5-123/2026", b.case_search.Match(host, case_url))})
+        b.sessions["42"] = sess
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "ack_callback"),
+        ):
+            with mock.patch.object(b.case_tracking, "DATABASE", b.Path(temp) / "cases.sqlite3"):
+                b.handle({"user_id": 23325864}, "", "case_watch:sample", "denied")
+                self.assertIn("сотрудникам с разрешением", menu.call_args.args[1])
+                b.handle(target, "", "case_watch:sample", "follow")
+                self.assertIn("Подписка включена.", menu.call_args.args[1])
+                case = b.case_tracking.subscriptions("42", 0)[0]
+                self.assertEqual(case["url"], case_url)
+                b.sessions.clear()
+                b.handle(target, "", "case_watches", "list")
+                self.assertIn("5-123/2026", menu.call_args.args[1])
+                b.handle(target, "", f"case_unwatch:{case['id']}", "unsubscribe")
+                self.assertEqual(b.case_tracking.subscriptions("42", 0), [])
+
     def test_poll_publish_sends_to_the_audience_and_accepts_one_vote_from_notification(self):
         creator = {"user_id": 81}
         member = {"user_id": 82, "chat_id": 122, "_private_chat": True}
@@ -546,6 +570,38 @@ class MaxBotTest(unittest.TestCase):
         self.assertIs(session.pdf_document, document)
         self.assertEqual(document.url, attachment["payload"]["url"])
         self.assertEqual(pages, [7, 3, 4, 5])
+
+    def test_pdf_merge_keeps_files_in_message_and_attachment_order(self):
+        target = {"user_id": 42, "chat_id": 84, "_private_chat": True}
+        urls = [f"https://fu.oneme.ru/{index}.pdf" for index in range(1, 4)]
+        files = [{"type": "file", "filename": f"{i}.pdf", "payload": {"url": url}, "size": 40} for i, url in enumerate(urls)]
+        pending = queue.Queue()
+
+        def merge(sources, result):
+            result.write_bytes(b"".join(source.read_bytes() for source in sources))
+
+        merged = []
+        with (
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "pdf_queue", pending),
+            mock.patch.object(b.pdf_pages, "download", side_effect=lambda url, path, *_args, **_kw: path.write_bytes(url.encode())),
+            mock.patch.object(b.pdf_pages, "merge_files", side_effect=merge),
+            mock.patch.object(b, "upload_and_send_file", side_effect=lambda recipient, path, _caption: merged.append((recipient, path.read_bytes()))),
+        ):
+            b.handle(target, "", "pdf_tools", "pdf-tools")
+            b.handle(target, "", "pdf_merge", "pdf-merge")
+            b.handle({**target, "_files": files[:2]}, "")
+            b.handle({**target, "_files": files[2:]}, "")
+            self.assertIn("Добавлено файлов — 3", menu.call_args.args[1])
+            b.handle(target, "", "pdf_merge_run", "merge-run")
+            job = pending.get_nowait()
+            with mock.patch.object(pending, "get", side_effect=[job, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.pdf_worker()
+
+        self.assertEqual(merged, [(target, "".join(urls).encode())])
+        self.assertIsNone(b.sessions["84"].pdf_merge)
 
     def test_vacation_periods_use_a_unique_roster_match_in_a_private_chat(self):
         admin = {"user_id": 42}
@@ -1255,10 +1311,11 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 8)
+        self.assertEqual(thread_cls.call_count, 9)
         thread_cls.assert_any_call(target=b.report_delivery_worker, daemon=True)
         thread_cls.assert_any_call(target=b.pdf_worker, daemon=True)
         thread_cls.assert_any_call(target=b.case_lookup_worker, daemon=True)
+        thread_cls.assert_any_call(target=b.case_tracking_worker, daemon=True)
         thread_cls.assert_any_call(target=b.poll_worker, daemon=True)
         thread_cls.assert_any_call(target=b.vacation_reminder_worker, daemon=True)
 

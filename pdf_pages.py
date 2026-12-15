@@ -11,6 +11,8 @@ from pathlib import Path
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_PAGES = 100
+MAX_MERGE_FILES = 10
+MERGE_DOWNLOAD_TIMEOUT_SECONDS = 90
 MEDIA_DOMAINS = ("max.ru", "oneme.ru", "okcdn.ru")
 DOWNLOAD_TIMEOUT_SECONDS = 45
 PROCESS_TIMEOUT_SECONDS = 60
@@ -59,19 +61,22 @@ class MediaRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download(url: str, destination: Path, token: str) -> None:
+def download(url: str, destination: Path, token: str, *, max_bytes: int = MAX_BYTES, deadline: float | None = None) -> None:
     host = media_host(url)
     request = urllib.request.Request(url)
     if host == "max.ru" or host.endswith(".max.ru"):
         request.add_unredirected_header("Authorization", token)
     opener = urllib.request.build_opener(MediaRedirect())
-    deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
-    with opener.open(request, timeout=15) as response, destination.open("wb") as file:
+    now = time.monotonic()
+    deadline = min(deadline, now + DOWNLOAD_TIMEOUT_SECONDS) if deadline is not None else now + DOWNLOAD_TIMEOUT_SECONDS
+    if deadline <= now:
+        raise PdfError("PDF не успели загрузиться. Попробуйте отправить меньше файлов.")
+    with opener.open(request, timeout=min(15, deadline - now)) as response, destination.open("wb") as file:
         size = 0
         while chunk := response.read(256 * 1024):
             size += len(chunk)
-            if size > MAX_BYTES:
-                raise PdfError("PDF больше 64 МБ. Пришлите файл меньшего размера.")
+            if size > max_bytes:
+                raise PdfError("Общий размер PDF больше 64 МБ.")
             if time.monotonic() > deadline:
                 raise PdfError("PDF не успел загрузиться. Пришлите его ещё раз.")
             file.write(chunk)
@@ -80,22 +85,30 @@ def download(url: str, destination: Path, token: str) -> None:
             raise PdfError("Файл не распознан как PDF. Пришлите PDF-документ.")
 
 
+def run_pdf(deadline: float, *command: str) -> str:
+    remaining = max(0.1, deadline - time.monotonic())
+    try:
+        return subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=remaining, check=True,
+            env={"PATH": os.defpath, "LC_ALL": "C"},
+        ).stdout
+    except subprocess.CalledProcessError:
+        raise PdfError("Не удалось обработать PDF. Проверьте, что файлы открываются без пароля.") from None
+    except subprocess.TimeoutExpired:
+        raise PdfError("PDF слишком долго обрабатывается. Попробуйте выбрать меньше страниц или файлов.") from None
+
+
+def merge_files(sources: list[Path], destination: Path, deadline: float | None = None) -> None:
+    if deadline is None:
+        deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
+    run_pdf(deadline, "pdfunite", *(str(path) for path in sources), str(destination))
+    if destination.stat().st_size > MAX_BYTES:
+        raise PdfError("Готовый PDF больше 64 МБ. Попробуйте выбрать меньше страниц или файлов.")
+
+
 def extract_pages(source: Path, destination: Path, pages: list[int]) -> None:
     deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
-
-    def run(*command: str) -> str:
-        remaining = max(0.1, deadline - time.monotonic())
-        try:
-            return subprocess.run(
-                command, capture_output=True, text=True, errors="replace", timeout=remaining, check=True,
-                env={"PATH": os.defpath, "LC_ALL": "C"},
-            ).stdout
-        except subprocess.CalledProcessError:
-            raise PdfError("Не удалось обработать PDF. Проверьте, что он открывается без пароля.") from None
-        except subprocess.TimeoutExpired:
-            raise PdfError("PDF слишком долго обрабатывается. Попробуйте выбрать меньше страниц.") from None
-
-    info = run("pdfinfo", str(source))
+    info = run_pdf(deadline, "pdfinfo", str(source))
     count = re.search(r"^Pages:\s+(\d+)\s*$", info, re.MULTILINE)
     if not count:
         raise PdfError("Не удалось определить количество страниц PDF.")
@@ -106,7 +119,7 @@ def extract_pages(source: Path, destination: Path, pages: list[int]) -> None:
     total = 0
     for page in pages:
         path = destination.parent / f"sheet-{page}.pdf"
-        run("pdfseparate", "-f", str(page), "-l", str(page), str(source), str(destination.parent / "sheet-%d.pdf"))
+        run_pdf(deadline, "pdfseparate", "-f", str(page), "-l", str(page), str(source), str(destination.parent / "sheet-%d.pdf"))
         total += path.stat().st_size
         if total > MAX_BYTES:
             raise PdfError("Выбранные страницы слишком большие для отправки. Выберите меньше страниц.")
@@ -114,6 +127,4 @@ def extract_pages(source: Path, destination: Path, pages: list[int]) -> None:
     if len(files) == 1:
         files[0].replace(destination)
     else:
-        run("pdfunite", *(str(path) for path in files), str(destination))
-        if destination.stat().st_size > MAX_BYTES:
-            raise PdfError("Готовый PDF больше 64 МБ. Выберите меньше страниц.")
+        merge_files(files, destination, deadline)

@@ -18,6 +18,7 @@ LINK = re.compile(r"<a\b[^>]*\bhref\s*=\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", r
 ROWS = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.I | re.S)
 CELLS = re.compile(r"<td\b[^>]*>(.*?)</td>", re.I | re.S)
 CANCELLED = re.compile(r"отменен|отменён|снят|отложен|перенесен|перенесён|не состоял", re.I)
+MOVEMENT = re.compile(r"<div\b[^>]*\bid\s*=\s*['\"]cont2['\"]", re.I)
 NO_MATCHES = re.compile(r"\b(?:дел[оа] не найден[оы]|ничего не найдено|не найдено ни одной записи)\b", re.I)
 MAX_RESULTS = 6
 # Category IDs and number fields used by the courts' public forms.
@@ -50,6 +51,12 @@ class Hearing:
         return f"{self.day:%d.%m.%Y}" + (f" в {self.at:%H:%M}" if self.at else "")
 
 
+@dataclass(frozen=True)
+class HearingEvent:
+    hearing: Hearing
+    cancelled: bool
+
+
 @dataclass
 class Match:
     host: str
@@ -57,6 +64,7 @@ class Match:
     hearing: Hearing | None = None
     saved_hearing: Hearing | None = None
     card_checked: bool = False
+    events: list[HearingEvent] | None = None
 
 
 @dataclass
@@ -128,17 +136,20 @@ def parse_hearing_date(day: str, at: str) -> Hearing | None:
     return Hearing(parsed_day, parsed_time)
 
 
-def nearest_hearing(page: str, now: datetime) -> Hearing | None:
-    hearings = []
+def hearing_events(page: str) -> list[HearingEvent]:
+    hearings: dict[Hearing, bool] = {}
     for row in ROWS.findall(page):
         cells = [clean(cell) for cell in CELLS.findall(row)]
-        if len(cells) < 3 or not re.fullmatch(r"(?:(?:предварительное\s+)?судебное\s+заседание|слушание дела)", cells[0], re.I):
-            continue
-        if CANCELLED.search(" ".join(cells[3:])):
+        if len(cells) < 3 or not re.match(r"(?:(?:предварительное\s+)?судебное\s+заседание|слушание дела)\b", cells[0], re.I):
             continue
         hearing = parse_hearing_date(cells[1], cells[2])
-        if hearing and hearing.is_upcoming(now):
-            hearings.append(hearing)
+        if hearing:
+            hearings[hearing] = hearings.get(hearing, False) or bool(CANCELLED.search(" ".join([cells[0], *cells[3:]])))
+    return [HearingEvent(hearing, cancelled) for hearing, cancelled in hearings.items()]
+
+
+def nearest_hearing(events: list[HearingEvent], now: datetime) -> Hearing | None:
+    hearings = (event.hearing for event in events if not event.cancelled and event.hearing.is_upcoming(now))
     return min(hearings, key=Hearing.sort_key, default=None)
 
 
@@ -238,7 +249,10 @@ def check_card(match: Match, now: datetime) -> None:
         return
     if re.search(r"<div\b[^>]*(?:class\s*=\s*['\"][^'\"]*\bcasenumber\b|id\s*=\s*['\"]cont[12]['\"])", page, re.I):
         match.card_checked = True
-        hearing = nearest_hearing(page, now)
+        events = hearing_events(page)
+        if MOVEMENT.search(page):
+            match.events = events
+        hearing = nearest_hearing(events, now)
         if hearing and (not match.hearing or hearing.sort_key() < match.hearing.sort_key()):
             match.hearing = hearing
 

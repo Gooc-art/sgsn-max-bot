@@ -23,6 +23,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import case_search
+import case_tracking
 import ditable
 import employee_registry
 import gigachat
@@ -53,7 +54,7 @@ ADMINISTRATIVE_BUTTON = ("Административное производст�
 ADMINISTRATIVE_ACTIONS = {
     "administrative", "/month", "month", "/week", "week", "/period", "period",
     "period_current", "period_custom", "choose_court", "run_confirm", "/status", "status", "cancel", "/weekly_here", "case_lookup",
-    "week_download", "week_refresh",
+    "week_download", "week_refresh", "case_watches",
 }
 OUTPUT_ROOT = Path("output")
 REPORT_FILES = (
@@ -73,6 +74,13 @@ class Consultation:
 class PdfDocument:
     url: str
     owner: str
+    pending: bool = False
+
+
+@dataclass
+class PdfMerge:
+    owner: str
+    files: list[tuple[str, int]] = field(default_factory=list)
     pending: bool = False
 
 
@@ -101,8 +109,10 @@ class Session:
     consultation: Consultation | None = None
     employee_input: str = ""
     pdf_document: PdfDocument | None = None
+    pdf_merge: PdfMerge | None = None
     poll_draft: PollDraft | None = None
     case_lookup: CaseLookup | None = None
+    case_choices: dict[str, tuple[str, case_search.Match]] = field(default_factory=dict)
 
 
 @dataclass
@@ -125,7 +135,7 @@ jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
 report_delivery_queue: queue.Queue[Job] = queue.Queue()
 consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
-pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument, list[int]]] = queue.Queue(maxsize=4)
+pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument | PdfMerge, list[int]]] = queue.Queue(maxsize=4)
 case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("Получить ID", "employee_id")
@@ -525,6 +535,22 @@ def upload_and_send_file(target: dict, path: Path, caption: str) -> None:
                 raise
 
 
+def pdf_attachment(file: dict) -> tuple[str, int]:
+    filename = file.get("filename")
+    if not isinstance(filename, str) or not filename.lower().endswith(".pdf"):
+        raise pdf_pages.PdfError("Прикрепите файл с расширением .pdf.")
+    size = file.get("size")
+    size = max(0, size) if isinstance(size, int) else 0
+    if size > pdf_pages.MAX_BYTES:
+        raise pdf_pages.PdfError("PDF больше 64 МБ. Пришлите файл меньшего размера.")
+    payload = file.get("payload")
+    url = payload.get("url") if isinstance(payload, dict) else None
+    if not isinstance(url, str) or not url:
+        raise pdf_pages.PdfError("Не удалось открыть вложение. Пришлите PDF ещё раз.")
+    pdf_pages.media_host(url)
+    return url, size
+
+
 def handle_pdf_input(target: dict, sess: Session, text: str) -> None:
     if target.get("chat_id") and not target.get("_private_chat"):
         return
@@ -535,19 +561,13 @@ def handle_pdf_input(target: dict, sess: Session, text: str) -> None:
         return
     files = target.get("_files", [])
     if files:
-        file = files[0]
-        filename = file.get("filename")
-        if len(files) != 1 or not isinstance(filename, str) or not filename.lower().endswith(".pdf"):
+        if len(files) != 1:
             send_text(target, "Пришлите один файл с расширением .pdf.")
             return
-        size = file.get("size")
-        if isinstance(size, int) and size > pdf_pages.MAX_BYTES:
-            send_text(target, "PDF больше 64 МБ. Пришлите файл меньшего размера.")
-            return
-        payload = file.get("payload")
-        url = payload.get("url") if isinstance(payload, dict) else None
-        if not isinstance(url, str) or not url:
-            send_text(target, "Не удалось открыть вложение. Пришлите PDF ещё раз.")
+        try:
+            url, _ = pdf_attachment(files[0])
+        except ValueError as exc:
+            send_text(target, str(exc))
             return
         sess.pdf_document = PdfDocument(url, owner)
         send_text(target, "Напишите номера страниц, например 3–5, 12. Считайте с первой страницы PDF.")
@@ -566,20 +586,77 @@ def handle_pdf_input(target: dict, sess: Session, text: str) -> None:
         send_text(target, "Бот уже обрабатывает несколько файлов. Попробуйте чуть позже.")
 
 
+def pdf_tool_buttons() -> list[list[tuple[str, str]]]:
+    return [[("Вынуть листы из PDF", "pdf_extract")], [("Склеить PDF", "pdf_merge")], [("🏠 Главное меню", "main")]]
+
+
+def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
+    task = sess.pdf_merge
+    if not task or task.owner != normalize_user_id(target.get("user_id")) or (target.get("chat_id") and not target.get("_private_chat")):
+        return
+    if task.pending:
+        send_text(target, "Подождите, бот готовит PDF.")
+        return
+    if action == "pdf_merge_run" and len(task.files) >= 2:
+        task.pending = True
+        try:
+            pdf_queue.put_nowait((target, sess, task, []))
+        except queue.Full:
+            task.pending = False
+            send_text(target, "Бот уже обрабатывает несколько файлов. Попробуйте чуть позже.")
+        return
+    try:
+        added = [pdf_attachment(file) for file in target.get("_files", [])]
+        files = [*task.files, *added]
+        if len(files) > pdf_pages.MAX_MERGE_FILES or sum(size for _, size in files) > pdf_pages.MAX_BYTES:
+            raise pdf_pages.PdfError(f"Можно склеить до {pdf_pages.MAX_MERGE_FILES} файлов общим размером до 64 МБ.")
+    except ValueError as exc:
+        send_text(target, str(exc))
+        return
+    task.files = files
+    text = f"Добавлено файлов — {len(files)}. "
+    buttons = [[("Начать заново", "pdf_merge")], nav_buttons("pdf_tools")]
+    if len(files) >= 2:
+        text += "Пришлите ещё PDF или нажмите «Склеить»."
+        buttons.insert(0, [("Склеить", "pdf_merge_run")])
+    else:
+        text += "Пришлите ещё PDF. Нужно минимум два файла."
+    show_menu(target, text, buttons)
+
+
 def pdf_worker() -> None:
     while True:
         target, sess, document, pages = pdf_queue.get()
         error = ""
         try:
-            if sess.pdf_document is not document or not is_allowed(target):
+            if (document is not sess.pdf_document and document is not sess.pdf_merge) or not is_allowed(target):
                 continue
             with tempfile.TemporaryDirectory(prefix="sgsn-pdf-") as temp:
-                source = Path(temp) / "source.pdf"
-                result = Path(temp) / "selected-pages.pdf"
-                pdf_pages.download(document.url, source, TOKEN)
-                pdf_pages.extract_pages(source, result, pages)
-                if sess.pdf_document is document and is_allowed(target):
-                    upload_and_send_file(target, result, f"Готово. Страниц в файле — {len(pages)}.")
+                if isinstance(document, PdfMerge):
+                    result = Path(temp) / "merged.pdf"
+                    sources = []
+                    remaining = pdf_pages.MAX_BYTES
+                    deadline = time.monotonic() + pdf_pages.MERGE_DOWNLOAD_TIMEOUT_SECONDS
+                    for url, _ in document.files:
+                        source = Path(temp) / f"input-{len(sources) + 1}.pdf"
+                        pdf_pages.download(url, source, TOKEN, max_bytes=remaining, deadline=deadline)
+                        remaining -= source.stat().st_size
+                        sources.append(source)
+                    pdf_pages.merge_files(sources, result)
+                    if sess.pdf_merge is document and is_allowed(target):
+                        upload_and_send_file(target, result, f"Готово. Склеено файлов — {len(sources)}.")
+                        with menu_lock:
+                            if sess.pdf_merge is document:
+                                sess.pdf_merge = None
+                                sess.step = ""
+                                safe_show_menu(target, "Работа с PDF", pdf_tool_buttons())
+                else:
+                    source = Path(temp) / "source.pdf"
+                    result = Path(temp) / "selected-pages.pdf"
+                    pdf_pages.download(document.url, source, TOKEN)
+                    pdf_pages.extract_pages(source, result, pages)
+                    if sess.pdf_document is document and is_allowed(target):
+                        upload_and_send_file(target, result, f"Готово. Страниц в файле — {len(pages)}.")
         except pdf_pages.PdfError as exc:
             error = str(exc)
         except Exception as exc:
@@ -588,7 +665,7 @@ def pdf_worker() -> None:
         finally:
             document.pending = False
             pdf_queue.task_done()
-        if error and sess.pdf_document is document and is_allowed(target):
+        if error and (sess.pdf_document is document or sess.pdf_merge is document) and is_allowed(target):
             try:
                 send_text(target, error)
             except Exception as exc:
@@ -811,7 +888,7 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
         [("Онлайн консультант", "consultant")],
         [EMPLOYEE_ID_BUTTON],
         [("График отпусков", "vacation")],
-        [("Вынуть листы из PDF", "pdf_extract")],
+        [("Работа с PDF", "pdf_tools")],
         [("Опросы", "polls")],
     ]
     if can_access_administrative(target):
@@ -942,6 +1019,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
 def administrative_buttons() -> list[list[tuple[str, str]]]:
     return [
         [("Найти дело по номеру", "case_lookup")],
+        [("Мои подписки на дела", "case_watches")],
         [("📆 Выгрузка текущей недели", "period_current")],
         [("📊 Выгрузка за месяц", "month")],
         [("📅 Выбрать период", "period"), ("📌 Статус выгрузки", "status")],
@@ -965,6 +1043,7 @@ def queue_case_lookup(target: dict, sess: Session, text: str) -> None:
         show_menu(target, str(exc), buttons)
         return
     sess.case_lookup = lookup
+    sess.case_choices.clear()
     safe_show_menu(target, f"Ищу дело № {lookup.number} в судах ЯНАО.", buttons)
     try:
         case_lookup_queue.put_nowait((target, sess, lookup))
@@ -981,22 +1060,75 @@ def case_lookup_worker() -> None:
             if sess.case_lookup is not lookup or not can_access_administrative(target):
                 continue
             buttons = []
+            choices = {}
             try:
                 result = case_search.find(lookup.number, datetime.now(timezone))
                 text = case_search.format_result(lookup.number, result)
                 for i, match in enumerate(result.matches, start=1):
                     label = "Открыть карточку" if len(result.matches) == 1 else f"Открыть карточку {i}"
-                    buttons.append([(label, match.url)])
+                    token = uuid.uuid4().hex[:16]
+                    choices[token] = (lookup.number, match)
+                    follow = "Следить за делом" if len(result.matches) == 1 else f"Следить за делом {i}"
+                    buttons.append([(label, match.url), (follow, f"case_watch:{token}")])
             except Exception as exc:
                 print(f"Court case lookup error: {type(exc).__name__}", file=sys.stderr)
                 text = "Не удалось завершить поиск. Повторите запрос чуть позже."
             with menu_lock:
                 if sess.case_lookup is lookup and can_access_administrative(target):
+                    sess.case_choices = choices
                     safe_show_menu(target, text, [*buttons, nav_buttons("administrative")])
         finally:
             if sess.case_lookup is lookup:
                 sess.case_lookup = None
             case_lookup_queue.task_done()
+
+
+def show_case_watches(target: dict, page: int = 0, notice: str = "") -> None:
+    watches = case_tracking.subscriptions(normalize_user_id(target["user_id"]), page)
+    buttons = []
+    lines = [notice, ""] if notice else []
+    if not watches:
+        lines.append("Подписок на дела пока нет. Найдите дело и нажмите «Следить за делом».")
+    else:
+        lines.append("Мои подписки на дела")
+    for i, watch in enumerate(watches[:case_tracking.PAGE_SIZE], start=page * case_tracking.PAGE_SIZE + 1):
+        lines.append(f"{i}. № {watch['number']} — {court_name(watch['host'])}")
+        buttons.append([(f"Карточка {i}", watch["url"]), (f"Отписаться {i}", f"case_unwatch:{watch['id']}")])
+    pages = []
+    if page:
+        pages.append(("Предыдущие", f"case_watches:{page - 1}"))
+    if len(watches) > case_tracking.PAGE_SIZE:
+        pages.append(("Следующие", f"case_watches:{page + 1}"))
+    if pages:
+        buttons.append(pages)
+    show_menu(target, "\n".join(lines), [*buttons, nav_buttons("administrative")])
+
+
+def case_tracking_worker() -> None:
+    timezone = ZoneInfo("Asia/Yekaterinburg")
+    while True:
+        try:
+            case_tracking.check_due(datetime.now(timezone), read_user_ids(ADMINISTRATIVE_USERS_FILE))
+            for _ in range(10):
+                notice = case_tracking.claim_notification(int(time.time()))
+                if notice is None:
+                    break
+                target = {"user_id": int(notice["user_id"])}
+                if not can_access_administrative(target):
+                    case_tracking.delete_notification(notice["id"])
+                    continue
+                try:
+                    response = send_text(target, notice["text"], [[("Открыть карточку", notice["url"])]])
+                    if response.get("success") is not False:
+                        case_tracking.delete_notification(notice["id"])
+                except urllib.error.HTTPError as exc:
+                    if exc.code in {400, 403, 404}:
+                        case_tracking.delete_notification(notice["id"])
+                except Exception as exc:
+                    print(f"Case tracking delivery error: {type(exc).__name__}", file=sys.stderr)
+        except Exception as exc:
+            print(f"Case tracking error: {type(exc).__name__}", file=sys.stderr)
+        time.sleep(60)
 
 
 def period_buttons() -> list[list[tuple[str, str]]]:
@@ -1329,10 +1461,12 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
     if handle_employee_registry(target, sess, text, payload, callback_id):
         sess.poll_draft = None
-        if sess.step in {"pdf_extract", "case_lookup"}:
+        if sess.step in {"pdf_extract", "pdf_merge", "case_lookup"}:
             sess.step = ""
             sess.pdf_document = None
+            sess.pdf_merge = None
             sess.case_lookup = None
+            sess.case_choices.clear()
         return
     poll_action = ""
     if text == "/polls" and not payload:
@@ -1343,7 +1477,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         poll_action = payload
     poll_input = sess.poll_draft and not (payload or callback_id or text.startswith("/"))
     administrative_input = sess.step in {"from", "to", "case_lookup"} and not (payload or callback_id or text.startswith("/"))
-    administrative_request = action in ADMINISTRATIVE_ACTIONS or action.startswith("court:") or administrative_input
+    administrative_request = action in ADMINISTRATIVE_ACTIONS or action.startswith(("court:", "case_watch:", "case_watches:", "case_unwatch:")) or administrative_input
     administrative_allowed = False
     if administrative_request or action == "/cancel":
         administrative_allowed = can_access_administrative(target, allow_group=action == "/weekly_here")
@@ -1363,10 +1497,12 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if administrative_request and not administrative_allowed:
         text = "Раздел «Административное производство» доступен сотрудникам с разрешением в личном чате с ботом."
         sess.case_lookup = None
+        sess.case_choices.clear()
         if is_allowed(target):
             sess.step = ""
             sess.consultation = None
             sess.pdf_document = None
+            sess.pdf_merge = None
             sess.poll_draft = None
             show_menu(target, text, main_buttons(target))
         else:
@@ -1377,7 +1513,9 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.step = ""
         sess.consultation = None
         sess.pdf_document = None
+        sess.pdf_merge = None
         sess.case_lookup = None
+        sess.case_choices.clear()
         handle_poll_menu(target, sess, poll_action, text)
         return
     sess.poll_draft = None
@@ -1389,12 +1527,21 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.step = ""
         sess.pdf_document = None
 
+    if sess.step == "pdf_merge":
+        if action == "pdf_merge_run" or not (payload or callback_id or text.startswith("/")):
+            handle_pdf_merge(target, sess, action)
+            return
+        sess.step = ""
+        sess.pdf_merge = None
+
     if sess.step == "case_lookup":
         if administrative_input:
             queue_case_lookup(target, sess, text)
             return
         sess.step = ""
         sess.case_lookup = None
+        if not action.startswith("case_watch:"):
+            sess.case_choices.clear()
 
     if action in {"/start", "start", "Старт", "main"}:
         sess.step = ""
@@ -1410,15 +1557,38 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.step = "case_lookup"
         sess.consultation = None
         show_menu(target, "Введите номер дела целиком, например 5-123/2026.", [nav_buttons("administrative")])
+    elif action == "case_watches" or action.startswith("case_watches:"):
+        page = action.partition(":")[2]
+        show_case_watches(target, int(page) if re.fullmatch(r"\d{1,5}", page) else 0)
+    elif action.startswith("case_watch:") and callback_id:
+        selected = sess.case_choices.get(action.partition(":")[2])
+        sess.case_choices.clear()
+        if selected:
+            added = case_tracking.subscribe(normalize_user_id(target["user_id"]), *selected)
+            show_case_watches(target, notice="Подписка включена." if added else "Вы уже следите за этим делом.")
+        else:
+            show_menu(target, "Найдите дело снова, чтобы подписаться.", administrative_buttons())
+    elif action.startswith("case_unwatch:") and callback_id:
+        removed = case_tracking.unsubscribe(normalize_user_id(target["user_id"]), action.partition(":")[2])
+        show_case_watches(target, notice="Подписка отключена." if removed else "Этой подписки уже нет.")
     elif action.partition(" ")[0] in {"vacation", "/vacation", "/vacation_link", "/vacation_unlink"}:
         handle_vacation(target, sess, action)
-    elif action == "pdf_extract":
+    elif action in {"pdf_tools", "pdf_extract", "pdf_merge"}:
         if target.get("chat_id") and not target.get("_private_chat"):
-            send_text(target, "Откройте личный чат с ботом, чтобы разделить PDF.")
+            send_text(target, "Откройте личный чат с ботом для работы с PDF.")
+        elif action == "pdf_tools":
+            sess.step = ""
+            sess.consultation = None
+            show_menu(target, "Работа с PDF", pdf_tool_buttons())
+        elif action == "pdf_merge":
+            sess.step = "pdf_merge"
+            sess.consultation = None
+            sess.pdf_merge = PdfMerge(normalize_user_id(target["user_id"]))
+            show_menu(target, "Пришлите от двух до десяти PDF в нужном порядке. Общий размер — до 64 МБ.", [nav_buttons("pdf_tools")])
         else:
             sess.step = "pdf_extract"
             sess.consultation = None
-            show_menu(target, "Пришлите один PDF-файл размером до 64 МБ.", [[("🏠 Главное меню", "main")]])
+            show_menu(target, "Пришлите один PDF-файл размером до 64 МБ.", [nav_buttons("pdf_tools")])
     elif action in {"/month", "month"}:
         sess.date_from, sess.date_to = last_full_month()
         sess.court = None
@@ -1546,6 +1716,7 @@ def main() -> int:
         threading.Thread(target=consultation_worker, daemon=True).start()
     threading.Thread(target=pdf_worker, daemon=True).start()
     threading.Thread(target=case_lookup_worker, daemon=True).start()
+    threading.Thread(target=case_tracking_worker, daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if ditable.enabled():
