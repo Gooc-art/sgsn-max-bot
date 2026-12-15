@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import case_search
 import ditable
 import employee_registry
 import gigachat
@@ -50,7 +51,7 @@ ADMINISTRATIVE_USERS_FILE = Path("~/.config/sgsn-max-bot/administrative-user-ids
 ADMINISTRATIVE_BUTTON = ("Административное производство", "administrative")
 ADMINISTRATIVE_ACTIONS = {
     "administrative", "/month", "month", "/week", "week", "/period", "period",
-    "period_current", "period_custom", "choose_court", "run_confirm", "/status", "status", "cancel", "/weekly_here",
+    "period_current", "period_custom", "choose_court", "run_confirm", "/status", "status", "cancel", "/weekly_here", "case_lookup",
 }
 POLL_ADMINS_FILE = Path("~/.config/sgsn-max-bot/poll-admin-user-ids").expanduser()
 POLL_MENU_BUTTONS = [[("К опросам", "polls"), ("🏠 Главное меню", "main")]]
@@ -77,6 +78,11 @@ class PollDraft:
     options: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CaseLookup:
+    number: str
+
+
 @dataclass
 class Session:
     step: str = ""
@@ -90,6 +96,7 @@ class Session:
     employee_input: str = ""
     pdf_document: PdfDocument | None = None
     poll_draft: PollDraft | None = None
+    case_lookup: CaseLookup | None = None
 
 
 @dataclass
@@ -111,6 +118,7 @@ jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
 consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
 pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument, list[int]]] = queue.Queue(maxsize=4)
+case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("Получить ID", "employee_id")
 EMPLOYEE_CANCEL_BUTTONS = [[("Отмена", "employee_cancel")]]
@@ -167,7 +175,11 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
     return {
         "type": "inline_keyboard",
         "payload": {
-            "buttons": [[{"type": "callback", "text": text, "payload": payload} for text, payload in row] for row in rows]
+            "buttons": [[
+                {"type": "link", "text": text, "url": value} if value.startswith("https://")
+                else {"type": "callback", "text": text, "payload": value}
+                for text, value in row
+            ] for row in rows]
         },
     }
 
@@ -921,6 +933,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
 
 def administrative_buttons() -> list[list[tuple[str, str]]]:
     return [
+        [("Найти дело по номеру", "case_lookup")],
         [("📊 Выгрузка за месяц", "month")],
         [("📅 Выбрать период", "period"), ("📌 Статус выгрузки", "status")],
         [("❌ Отмена", "cancel")],
@@ -930,6 +943,51 @@ def administrative_buttons() -> list[list[tuple[str, str]]]:
 
 def nav_buttons(back: str = "main") -> list[tuple[str, str]]:
     return [("⬅️ Назад", back), ("🏠 Главное меню", "main")]
+
+
+def queue_case_lookup(target: dict, sess: Session, text: str) -> None:
+    if sess.case_lookup is not None:
+        send_text(target, "Поиск ещё идёт.")
+        return
+    buttons = [nav_buttons("administrative")]
+    try:
+        lookup = CaseLookup(case_search.canonical_number(text))
+    except ValueError as exc:
+        show_menu(target, str(exc), buttons)
+        return
+    sess.case_lookup = lookup
+    safe_show_menu(target, f"Ищу дело № {lookup.number} в судах ЯНАО.", buttons)
+    try:
+        case_lookup_queue.put_nowait((target, sess, lookup))
+    except queue.Full:
+        sess.case_lookup = None
+        show_menu(target, "Поиск сейчас занят. Повторите запрос чуть позже.", buttons)
+
+
+def case_lookup_worker() -> None:
+    timezone = ZoneInfo("Asia/Yekaterinburg")
+    while True:
+        target, sess, lookup = case_lookup_queue.get()
+        try:
+            if sess.case_lookup is not lookup or not can_access_administrative(target):
+                continue
+            buttons = []
+            try:
+                result = case_search.find(lookup.number, datetime.now(timezone))
+                text = case_search.format_result(lookup.number, result)
+                for i, match in enumerate(result.matches, start=1):
+                    label = "Открыть карточку" if len(result.matches) == 1 else f"Открыть карточку {i}"
+                    buttons.append([(label, match.url)])
+            except Exception as exc:
+                print(f"Court case lookup error: {type(exc).__name__}", file=sys.stderr)
+                text = "Не удалось завершить поиск. Повторите запрос чуть позже."
+            with menu_lock:
+                if sess.case_lookup is lookup and can_access_administrative(target):
+                    safe_show_menu(target, text, [*buttons, nav_buttons("administrative")])
+        finally:
+            if sess.case_lookup is lookup:
+                sess.case_lookup = None
+            case_lookup_queue.task_done()
 
 
 def period_buttons() -> list[list[tuple[str, str]]]:
@@ -1180,9 +1238,10 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
     if handle_employee_registry(target, sess, text, payload, callback_id):
         sess.poll_draft = None
-        if sess.step == "pdf_extract":
+        if sess.step in {"pdf_extract", "case_lookup"}:
             sess.step = ""
             sess.pdf_document = None
+            sess.case_lookup = None
         return
     poll_action = ""
     if text == "/polls" and not payload:
@@ -1192,7 +1251,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     }:
         poll_action = payload
     poll_input = sess.poll_draft and not (payload or callback_id or text.startswith("/"))
-    administrative_input = sess.step in {"from", "to"} and not (payload or callback_id or text.startswith("/"))
+    administrative_input = sess.step in {"from", "to", "case_lookup"} and not (payload or callback_id or text.startswith("/"))
     administrative_request = action in ADMINISTRATIVE_ACTIONS or action.startswith("court:") or administrative_input
     administrative_allowed = False
     if administrative_request or action == "/cancel":
@@ -1212,6 +1271,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
 
     if administrative_request and not administrative_allowed:
         text = "Раздел «Административное производство» доступен сотрудникам с разрешением в личном чате с ботом."
+        sess.case_lookup = None
         if is_allowed(target):
             sess.step = ""
             sess.consultation = None
@@ -1226,6 +1286,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.step = ""
         sess.consultation = None
         sess.pdf_document = None
+        sess.case_lookup = None
         handle_poll_menu(target, sess, poll_action, text)
         return
     sess.poll_draft = None
@@ -1237,6 +1298,13 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.step = ""
         sess.pdf_document = None
 
+    if sess.step == "case_lookup":
+        if administrative_input:
+            queue_case_lookup(target, sess, text)
+            return
+        sess.step = ""
+        sess.case_lookup = None
+
     if action in {"/start", "start", "Старт", "main"}:
         sess.step = ""
         sess.consultation = None
@@ -1247,6 +1315,10 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if sess.step == "consultant":
             sess.step = ""
         show_menu(target, "Административное производство", administrative_buttons())
+    elif action == "case_lookup":
+        sess.step = "case_lookup"
+        sess.consultation = None
+        show_menu(target, "Введите номер дела целиком, например 5-123/2026.", [nav_buttons("administrative")])
     elif action.partition(" ")[0] in {"vacation", "/vacation", "/vacation_link", "/vacation_unlink"}:
         handle_vacation(target, sess, action)
     elif action == "pdf_extract":
@@ -1388,6 +1460,7 @@ def main() -> int:
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
     threading.Thread(target=pdf_worker, daemon=True).start()
+    threading.Thread(target=case_lookup_worker, daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if ditable.enabled():

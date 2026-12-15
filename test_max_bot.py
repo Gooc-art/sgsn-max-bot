@@ -235,7 +235,7 @@ class MaxBotTest(unittest.TestCase):
                             b.handle(target, "", payload, f"cb{i}")
 
         self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_extract", "polls"])
-        self.assertEqual(menus[1], ["month", "period", "status", "cancel", "main"])
+        self.assertEqual(menus[1], ["case_lookup", "month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
@@ -286,6 +286,42 @@ class MaxBotTest(unittest.TestCase):
                 self.assertNotIn([b.ADMINISTRATIVE_BUTTON], menu.call_args.args[2])
                 start_job.assert_not_called()
                 save_weekly_chat.assert_not_called()
+
+    def test_case_lookup_uses_the_administrative_allowlist_and_reports_a_public_card(self):
+        target = {"user_id": 42}
+        jobs = queue.Queue()
+        host = "noyabrsky--ynao.sudrf.ru"
+        link = f"https://{host}/modules.php?name=sud_delo&name_op=case&case_id=17"
+        found = b.case_search.LookupResult([b.case_search.Match(host, link)], 0, 1, True)
+        with (
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "send_text") as reply,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "case_lookup_queue", jobs),
+            mock.patch.object(b.case_search, "find", return_value=found) as find,
+        ):
+            b.handle({"user_id": 23325864}, "", "case_lookup", "denied")
+            self.assertIn("сотрудникам с разрешением", menu.call_args.args[1])
+            b.handle({"user_id": 42, "chat_id": 200}, "", "case_lookup", "group")
+            self.assertIn("в личном чате", menu.call_args.args[1])
+            self.assertTrue(jobs.empty())
+            b.handle(target, "", "case_lookup", "lookup")
+            self.assertIn("Введите номер дела", menu.call_args.args[1])
+            b.handle(target, "123")
+            self.assertIn("номер дела целиком", menu.call_args.args[1])
+            b.handle(target, "№ 5–00123 / 2026")
+            b.handle(target, "5-124/2026")
+            reply.assert_called_once_with(target, "Поиск ещё идёт.")
+            job = jobs.get_nowait()
+            with mock.patch.object(jobs, "get", side_effect=[job, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.case_lookup_worker()
+
+            self.assertEqual(find.call_args.args[0], "5-123/2026")
+            self.assertIn("Ноябрьский городской суд", menu.call_args.args[1])
+            card = b.keyboard(menu.call_args.args[2])["payload"]["buttons"][0][0]
+            self.assertEqual(card, {"type": "link", "text": "Открыть карточку", "url": link})
+            self.assertIsNone(b.sessions["42"].case_lookup)
 
     def test_poll_publish_sends_to_the_audience_and_accepts_one_vote_from_notification(self):
         creator = {"user_id": 81}
@@ -1130,8 +1166,9 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 6)
+        self.assertEqual(thread_cls.call_count, 7)
         thread_cls.assert_any_call(target=b.pdf_worker, daemon=True)
+        thread_cls.assert_any_call(target=b.case_lookup_worker, daemon=True)
         thread_cls.assert_any_call(target=b.poll_worker, daemon=True)
         thread_cls.assert_any_call(target=b.vacation_reminder_worker, daemon=True)
 
