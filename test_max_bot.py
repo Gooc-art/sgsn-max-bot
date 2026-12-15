@@ -235,10 +235,99 @@ class MaxBotTest(unittest.TestCase):
                             b.handle(target, "", payload, f"cb{i}")
 
         self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_extract", "polls"])
-        self.assertEqual(menus[1], ["case_lookup", "month", "period", "status", "cancel", "main"])
+        self.assertEqual(menus[1], ["case_lookup", "period_current", "month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_week_export_is_shared_and_remains_available_after_restart(self):
+        b.ADMINISTRATIVE_USERS_FILE.write_text("42\n81\n", encoding="utf-8")
+        first = {"user_id": 42}
+        second = {"user_id": 81}
+        start, end = dt.date(2026, 12, 14), dt.date(2026, 12, 20)
+        court = "noyabrsky--ynao.sudrf.ru"
+        exports = queue.Queue()
+        deliveries = queue.Queue()
+
+        def finish_export(*_args, **_kwargs):
+            output = job.outdir
+            output.mkdir(parents=True)
+            (output / "report.xlsx").write_bytes(b"xlsx from the first request")
+            (output / "report.csv").write_text("Номер дела\n5-123/2026\n", encoding="utf-8")
+            (output / "run_log.csv").write_text("Суд,Дата,URL,Ошибка,Детали\n", encoding="utf-8")
+            return mock.Mock(returncode=0, stdout="rows=1", stderr="")
+
+        def upload(target, path, _caption):
+            uploaded.append((target, path.name, path.read_bytes()))
+
+        uploaded = []
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "current_week", return_value=(start, end)),
+            mock.patch.object(b, "job_queue", exports),
+            mock.patch.object(b, "report_delivery_queue", deliveries),
+            mock.patch.dict(b.jobs, clear=True),
+            mock.patch.object(b, "upload_and_send_file", side_effect=upload),
+            mock.patch.object(b.subprocess, "run", side_effect=finish_export) as generate,
+        ):
+            with mock.patch.object(b, "OUTPUT_ROOT", b.Path(temp)):
+                for target in (first, second):
+                    b.handle(target, "", "period_current", f"period-{target['user_id']}")
+                    b.handle(target, "", f"court:{court}", f"court-{target['user_id']}")
+                    b.handle(target, "", "run_confirm", f"confirm-{target['user_id']}")
+                self.assertEqual(exports.qsize(), 1)
+                self.assertIn("уже собирается", menu.call_args.args[1])
+                job = exports.get_nowait()
+                self.assertEqual(b.sessions["81"].last_job, job.id)
+                with mock.patch.object(exports, "get", side_effect=[job, KeyboardInterrupt]):
+                    with self.assertRaises(KeyboardInterrupt):
+                        b.worker()
+
+                b.jobs.clear()
+                b.sessions.clear()
+                b.handle(second, "", "period_current", "period-again")
+                b.handle(second, "", f"court:{court}", "court-again")
+                self.assertIn("Выгрузка уже готова", menu.call_args.args[1])
+                self.assertEqual(menu.call_args.args[2][0], [("Получить готовую", "week_download")])
+                b.handle(second, "", "week_download", "download")
+                saved_job = deliveries.get_nowait()
+                with mock.patch.object(deliveries, "get", side_effect=[saved_job, KeyboardInterrupt]):
+                    with self.assertRaises(KeyboardInterrupt):
+                        b.report_delivery_worker()
+
+                self.assertIn((second, "report.xlsx", b"xlsx from the first request"), uploaded)
+                generate.assert_called_once()
+                self.assertTrue(exports.empty())
+                b.handle(second, "", "week_refresh", "refresh")
+                refresh = exports.get_nowait()
+                self.assertIsNone(refresh.saved_report)
+                self.assertNotEqual(refresh.outdir, job.outdir)
+
+    def test_weekly_catalog_recognizes_an_existing_report_by_exact_scope(self):
+        start, end = dt.date(2026, 12, 14), dt.date(2026, 12, 20)
+        court = "noyabrsky--ynao.sudrf.ru"
+        other = "nadymsky--ynao.sudrf.ru"
+        with tempfile.TemporaryDirectory() as temp:
+            root = b.Path(temp)
+            report = root / "bot" / "existing-job"
+            schedules = report / "cache" / "schedules" / court
+            schedules.mkdir(parents=True)
+            for day in range(6):
+                (schedules / f"{start + dt.timedelta(days=day)}.html").touch()
+            (report / "report.xlsx").write_bytes(b"xlsx")
+            (report / "report.csv").write_text("Номер дела\n5-123/2026\n", encoding="utf-8")
+            (report / "run_log.csv").write_text(
+                f"Суд,Дата,URL,Ошибка,Детали\nСуд,2026-12-20,https://{court}/modules.php?H_date=20.12.2026,Timeout,\n",
+                encoding="utf-8",
+            )
+            saved = b.weekly_reports.find(root, start, end, court, {court, other})
+            self.assertEqual(saved.outdir, report)
+            self.assertTrue(saved.partial)
+            self.assertIsNone(b.weekly_reports.find(root, start, end, None, {court, other}))
+            self.assertIsNone(b.weekly_reports.find(root, start, end, other, {court, other}))
+            self.assertIsNone(b.weekly_reports.find(root, start - dt.timedelta(days=7), end - dt.timedelta(days=7), court, {court, other}))
 
     def test_administrative_access_is_independent_and_denies_groups_and_old_buttons(self):
         b.ADMINISTRATIVE_USERS_FILE.write_text("42\n81\n", encoding="utf-8")
@@ -1166,7 +1255,8 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 7)
+        self.assertEqual(thread_cls.call_count, 8)
+        thread_cls.assert_any_call(target=b.report_delivery_worker, daemon=True)
         thread_cls.assert_any_call(target=b.pdf_worker, daemon=True)
         thread_cls.assert_any_call(target=b.case_lookup_worker, daemon=True)
         thread_cls.assert_any_call(target=b.poll_worker, daemon=True)

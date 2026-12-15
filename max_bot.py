@@ -30,6 +30,7 @@ import google_sheets
 import pdf_pages
 import polls
 import vacation_schedule
+import weekly_reports
 from sud_export import COURTS, write_xlsx
 
 
@@ -52,7 +53,12 @@ ADMINISTRATIVE_BUTTON = ("Административное производст�
 ADMINISTRATIVE_ACTIONS = {
     "administrative", "/month", "month", "/week", "week", "/period", "period",
     "period_current", "period_custom", "choose_court", "run_confirm", "/status", "status", "cancel", "/weekly_here", "case_lookup",
+    "week_download", "week_refresh",
 }
+OUTPUT_ROOT = Path("output")
+REPORT_FILES = (
+    ("report.xlsx", "Excel-отчет"), ("report.pdf", "PDF-версия"), ("report.html", "HTML-отчет"), ("report.csv", "CSV-данные"),
+)
 POLL_ADMINS_FILE = Path("~/.config/sgsn-max-bot/poll-admin-user-ids").expanduser()
 POLL_MENU_BUTTONS = [[("К опросам", "polls"), ("🏠 Главное меню", "main")]]
 
@@ -111,11 +117,13 @@ class Job:
     rows: int = 0
     error: str = ""
     started_at: float = field(default_factory=time.time)
+    saved_report: weekly_reports.Report | None = None
 
 
 sessions: dict[str, Session] = {}
 jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
+report_delivery_queue: queue.Queue[Job] = queue.Queue()
 consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
 pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument, list[int]]] = queue.Queue(maxsize=4)
 case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
@@ -934,6 +942,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
 def administrative_buttons() -> list[list[tuple[str, str]]]:
     return [
         [("Найти дело по номеру", "case_lookup")],
+        [("📆 Выгрузка текущей недели", "period_current")],
         [("📊 Выгрузка за месяц", "month")],
         [("📅 Выбрать период", "period"), ("📌 Статус выгрузки", "status")],
         [("❌ Отмена", "cancel")],
@@ -1019,7 +1028,7 @@ def last_full_month(today: date | None = None) -> tuple[date, date]:
 
 
 def current_week(today: date | None = None) -> tuple[date, date]:
-    today = today or date.today()
+    today = today or datetime.now(ZoneInfo("Asia/Yekaterinburg")).date()
     start = today - timedelta(days=today.weekday())
     return start, start + timedelta(days=6)
 
@@ -1045,15 +1054,15 @@ def rows_count(csv_path: Path) -> int:
         return max(0, sum(1 for _ in f) - 1)
 
 
-def start_job(target: dict, start: date, end: date, court: str | None) -> Job:
+def start_job(target: dict, start: date, end: date, court: str | None, *, saved_report: weekly_reports.Report | None = None) -> Job:
     if (end - start).days + 1 > MAX_DAYS:
         raise ValueError(f"Период слишком большой. Максимум: {MAX_DAYS} дней.")
     job_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-    outdir = Path("output") / "bot" / job_id
-    job = Job(job_id, target, start, end, court, outdir)
+    outdir = saved_report.outdir if saved_report else OUTPUT_ROOT / "bot" / job_id
+    job = Job(job_id, target, start, end, court, outdir, saved_report=saved_report)
     jobs[job_id] = job
     sessions.setdefault(session_key(target), Session()).last_job = job_id
-    job_queue.put(job)
+    (report_delivery_queue if saved_report else job_queue).put(job)
     return job
 
 
@@ -1062,11 +1071,58 @@ def court_name(host: str | None) -> str:
 
 
 def show_confirm(target: dict, sess: Session) -> None:
-    show_menu(
-        target,
-        f"Проверьте параметры:\nПериод: {sess.date_from:%d.%m.%Y}-{sess.date_to:%d.%m.%Y}\nСуд: {court_name(sess.court)}",
-        confirm_buttons(),
-    )
+    period = f"Период: {sess.date_from:%d.%m.%Y}-{sess.date_to:%d.%m.%Y}\nСуд: {court_name(sess.court)}"
+    saved = weekly_reports.find(OUTPUT_ROOT, sess.date_from, sess.date_to, sess.court, set(COURTS))
+    if saved:
+        completed = datetime.fromtimestamp(saved.completed_ns / 1_000_000_000, ZoneInfo("Asia/Yekaterinburg"))
+        text = f"Выгрузка уже готова\n{period}\nСобрана {completed:%d.%m.%Y в %H:%M}. Записей — {saved.rows}."
+        if saved.partial:
+            text += "\nПри сборе были ошибки. Подробности в логе выгрузки."
+        buttons = [[("Получить готовую", "week_download")], [("Собрать заново", "week_refresh")], *confirm_buttons()[1:]]
+        show_menu(target, text, buttons)
+    else:
+        show_menu(target, f"Проверьте параметры:\n{period}", confirm_buttons())
+
+
+def handle_export_request(target: dict, sess: Session, action: str) -> None:
+    status_buttons = [[("📌 Статус выгрузки", "status")], nav_buttons("administrative")]
+    last_job = jobs.get(sess.last_job or "")
+    if sess.step == "running" and (last_job is None or last_job.status in {"queued", "running"}):
+        show_menu(target, "Выгрузка уже выполняется.", status_buttons)
+        return
+    start, end = sess.date_from, sess.date_to
+    if start is None or end is None:
+        sess.step = "period"
+        show_menu(target, "Сначала выберите период выгрузки.", period_buttons())
+        return
+    if action != "run_confirm" and not weekly_reports.is_week(start, end):
+        show_confirm(target, sess)
+        return
+    saved = None
+    if action != "week_refresh":
+        saved = weekly_reports.find(OUTPUT_ROOT, start, end, sess.court, set(COURTS))
+    if action == "week_download" and saved is None:
+        show_menu(target, "Готовой выгрузки больше нет. Можно собрать новую.", confirm_buttons())
+        return
+    if saved is None and weekly_reports.is_week(start, end):
+        for job in jobs.values():
+            if (job.date_from, job.date_to, job.court) == (start, end, sess.court) and job.saved_report is None and job.status in {"queued", "running"}:
+                sess.last_job = job.id
+                sess.step = "running"
+                show_menu(target, "Выгрузка за эту неделю и суд уже собирается. Готовый отчёт можно получить через статус выгрузки.", status_buttons)
+                return
+    with menu_lock:
+        try:
+            if saved:
+                start_job(target, start, end, sess.court, saved_report=saved)
+                text = "Отправляю готовую выгрузку."
+            else:
+                job = start_job(target, start, end, sess.court)
+                text = f"Принял, собираю отчет за {job.date_from:%d.%m.%Y}-{job.date_to:%d.%m.%Y}. Суд: {court_name(job.court)}. Это может занять несколько минут."
+            sess.step = "running"
+            show_menu(target, text, status_buttons)
+        except ValueError as exc:
+            show_menu(target, str(exc), administrative_buttons())
 
 
 def save_weekly_chat(target: dict) -> bool:
@@ -1084,6 +1140,54 @@ def done_message(job: Job) -> str:
     if job.rows == 0 and job.date_to > date.today():
         text += " Часть периода в будущем, расписание могло быть еще не опубликовано."
     return text
+
+
+def send_export_files(target: dict, outdir: Path) -> int:
+    sent = 0
+    for name, caption in REPORT_FILES:
+        path = outdir / name
+        if path.exists() and can_access_administrative(target):
+            try:
+                upload_and_send_file(target, path, caption)
+                sent += 1
+            except Exception as exc:
+                print(f"file upload error {path}: {exc}", file=sys.stderr)
+    log = outdir / "run_log.csv"
+    if log.exists() and log.stat().st_size > 64 and can_access_administrative(target):
+        try:
+            upload_and_send_file(target, log, "Лог выполнения")
+        except Exception as exc:
+            print(f"log upload error {log}: {exc}", file=sys.stderr)
+    return sent
+
+
+def report_delivery_worker() -> None:
+    while True:
+        job = report_delivery_queue.get()
+        job.status = "running"
+        try:
+            if not can_access_administrative(job.target):
+                continue
+            report = job.saved_report
+            with tempfile.TemporaryDirectory(prefix="sgsn-week-") as temp:
+                outdir = Path(temp)
+                weekly_reports.copy_files(report, outdir, [*(name for name, _ in REPORT_FILES), "run_log.csv"])
+                if not send_export_files(job.target, outdir):
+                    raise ValueError("Не удалось отправить сохранённую выгрузку. Попробуйте ещё раз.")
+            job.rows = report.rows
+            job.status = "done"
+            if can_access_administrative(job.target):
+                text = f"Готовая выгрузка за {job.date_from:%d.%m.%Y}–{job.date_to:%d.%m.%Y}. Суд — {court_name(job.court)}. Записей — {job.rows}."
+                safe_show_menu(job.target, text, administrative_buttons())
+        except Exception as exc:
+            job.status = "error"
+            job.error = str(exc)
+            if can_access_administrative(job.target):
+                safe_show_menu(job.target, f"Выгрузку не удалось отправить. {job.error[:800]}", administrative_buttons())
+        finally:
+            if not can_access_administrative(job.target):
+                job.status = "cancelled"
+            report_delivery_queue.task_done()
 
 
 def worker() -> None:
@@ -1117,25 +1221,12 @@ def worker() -> None:
                 continue
             match = re.search(r"rows=(\d+)", result.stdout)
             job.rows = int(match.group(1)) if match else rows_count(job.outdir / "report.csv")
+            try:
+                weekly_reports.record(job.outdir, job.date_from, job.date_to, job.court, job.rows)
+            except (OSError, ValueError) as exc:
+                print(f"weekly report metadata error: {exc}", file=sys.stderr)
             job.status = "done"
-            for name, caption in (
-                ("report.xlsx", "Excel-отчет"),
-                ("report.pdf", "PDF-версия"),
-                ("report.html", "HTML-отчет"),
-                ("report.csv", "CSV-данные"),
-            ):
-                path = job.outdir / name
-                if path.exists():
-                    try:
-                        upload_and_send_file(job.target, path, caption)
-                    except Exception as exc:
-                        print(f"file upload error {path}: {exc}", file=sys.stderr)
-            log = job.outdir / "run_log.csv"
-            if log.exists() and log.stat().st_size > 64:
-                try:
-                    upload_and_send_file(job.target, log, "Лог выполнения")
-                except Exception as exc:
-                    print(f"log upload error {log}: {exc}", file=sys.stderr)
+            send_export_files(job.target, job.outdir)
             safe_show_menu(job.target, f"{done_message(job)} Можно запускать новую выгрузку.", administrative_buttons())
         except Exception as exc:
             job.status = "error"
@@ -1356,6 +1447,10 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if not job:
             show_menu(target, "Задач пока нет.", buttons)
         else:
+            if job.status == "done" and weekly_reports.find(OUTPUT_ROOT, job.date_from, job.date_to, job.court, set(COURTS)):
+                sess.date_from, sess.date_to, sess.court = job.date_from, job.date_to, job.court
+                sess.step = "confirm"
+                buttons.insert(0, [("Получить готовую", "week_download")])
             show_menu(target, f"Последняя задача: {job.status}. Суд: {court_name(job.court)}. Записей: {job.rows}. Ошибка: {job.error or '-'}", buttons)
     elif action == "consultant":
         if not gigachat.AUTH_KEY:
@@ -1388,19 +1483,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             sess.court = None if court == "all" else court
             sess.step = "confirm"
             show_confirm(target, sess)
-    elif action == "run_confirm":
-        if sess.step == "running":
-            show_menu(target, "Выгрузка уже выполняется.", [[("📌 Статус выгрузки", "status")], [("🏠 Главное меню", "main")]])
-        elif not sess.date_from or not sess.date_to:
-            sess.step = "period"
-            show_menu(target, "Сначала выберите период выгрузки.", period_buttons())
-        else:
-            try:
-                job = start_job(target, sess.date_from, sess.date_to, sess.court)
-                sess.step = "running"
-                show_menu(target, f"Принял, собираю отчет за {job.date_from:%d.%m.%Y}-{job.date_to:%d.%m.%Y}. Суд: {court_name(job.court)}. Это может занять несколько минут.", [[("📌 Статус выгрузки", "status")], [("🏠 Главное меню", "main")]])
-            except ValueError as exc:
-                show_menu(target, str(exc), administrative_buttons())
+    elif action in {"run_confirm", "week_download", "week_refresh"}:
+        handle_export_request(target, sess, action)
     elif sess.step == "consultant" and sess.consultation is not None:
         if not (payload or callback_id or text.startswith("/")):
             ask_consultant(target, sess.consultation, text)
@@ -1457,6 +1541,7 @@ def main() -> int:
         parser.error("use --poll")
     for _ in range(max(1, WORKER_COUNT)):
         threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=report_delivery_worker, daemon=True).start()
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
     threading.Thread(target=pdf_worker, daemon=True).start()
