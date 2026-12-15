@@ -107,7 +107,7 @@ class MaxBotTest(unittest.TestCase):
                 with mock.patch.object(b, "show_menu", side_effect=lambda _target, text, _buttons: shown.append(text)):
                     b.handle({"user_id": 100}, "/start")
 
-        self.assertIn("Бот СГСН", shown[0])
+        self.assertEqual(shown[0], "Главное меню")
 
     def test_admin_denies_access_and_deletes_request(self):
         b.ACCESS_ADMIN_USER_IDS = {"23325864"}

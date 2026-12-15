@@ -1570,7 +1570,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.consultation = None
         if not callback_id:
             sess.menu_message_id = None
-        show_menu(target, "Бот СГСН ЯНАО делает выгрузку судебных дел в Excel/PDF/CSV.", main_buttons(target))
+        show_menu(target, "Главное меню", main_buttons(target))
     elif action == "administrative":
         if sess.step == "consultant":
             sess.step = ""
