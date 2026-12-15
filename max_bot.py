@@ -391,10 +391,7 @@ def access_buttons(user_id: object) -> list[list[tuple[str, str]]]:
     return [[("✅ Разрешить", f"access:allow:{normalized}"), ("❌ Запретить", f"access:deny:{normalized}")]]
 
 
-def resolve_access_admin_message(target: dict, source_message_id: str, text: str) -> None:
-    if not source_message_id:
-        send_text(target, text)
-        return
+def remove_or_resolve_message(source_message_id: str, text: str) -> None:
     params = {"message_id": source_message_id}
     try:
         if request("DELETE", "/messages", params).get("success") is True:
@@ -402,15 +399,15 @@ def resolve_access_admin_message(target: dict, source_message_id: str, text: str
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return
-        print(f"access admin message delete error: {error}", file=sys.stderr)
+        print(f"message delete error: {error}", file=sys.stderr)
     except Exception as error:
-        print(f"access admin message delete error: {error}", file=sys.stderr)
+        print(f"message delete error: {error}", file=sys.stderr)
     try:
         result = request("PUT", "/messages", params, {"text": text[:4000], "attachments": []})
         if result.get("success") is False:
-            print("access admin message edit was rejected", file=sys.stderr)
+            print("message edit was rejected", file=sys.stderr)
     except Exception as error:
-        print(f"access admin message edit error: {error}", file=sys.stderr)
+        print(f"message edit error: {error}", file=sys.stderr)
 
 
 def handle_access_decision(target: dict, action: str, callback_id: str, source_message_id: str = "") -> bool:
@@ -439,7 +436,10 @@ def handle_access_decision(target: dict, action: str, callback_id: str, source_m
             answer_callback(callback_id, text)
         except Exception as error:
             print(f"access decision callback error: {error}", file=sys.stderr)
-    resolve_access_admin_message(target, source_message_id, text)
+    if source_message_id:
+        remove_or_resolve_message(source_message_id, text)
+    else:
+        send_text(target, text)
     return True
 
 
@@ -1123,14 +1123,21 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
     if callback_id and payload.startswith("poll_vote:"):
         vote_match = re.fullmatch(r"poll_vote:([0-9a-f]{32}):([0-9])", payload)
+        vote_result = None
         if not vote_match or not target.get("user_id") or (target.get("chat_id") and not target.get("_private_chat")):
             reply = "Откройте опрос в личном чате с ботом."
         else:
-            reply = polls.vote(vote_match[1], normalize_user_id(target["user_id"]), int(vote_match[2]))
+            vote_result = polls.vote(vote_match[1], normalize_user_id(target["user_id"]), int(vote_match[2]))
+            reply = vote_result.value
         try:
             answer_callback(callback_id, reply)
         except Exception as exc:
             print(f"Poll callback error: {type(exc).__name__}", file=sys.stderr)
+        if source_message_id and vote_result in {polls.VoteResult.ACCEPTED, polls.VoteResult.ALREADY_RECORDED}:
+            if source_message_id == sess.menu_message_id:
+                safe_show_menu(target, reply, POLL_MENU_BUTTONS)
+            else:
+                remove_or_resolve_message(source_message_id, reply)
         return
     if handle_employee_registry(target, sess, text, payload, callback_id):
         sess.poll_draft = None

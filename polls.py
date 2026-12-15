@@ -4,11 +4,20 @@ import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
+from enum import Enum
 from pathlib import Path
 
 
 DATABASE = Path("~/.config/sgsn-max-bot/polls.sqlite3").expanduser()
 PAGE_SIZE = 6
+
+
+class VoteResult(Enum):
+    ACCEPTED = "Голос учтён. Спасибо!"
+    ALREADY_RECORDED = "Ваш голос уже учтён."
+    CLOSED = "Опрос закрыт."
+    INVALID_CHOICE = "Такого варианта ответа нет."
+    INELIGIBLE = "Этот опрос вам недоступен."
 
 
 @contextmanager
@@ -93,25 +102,25 @@ def details(poll_id: str, user_id: str, admin: bool) -> tuple[sqlite3.Row, list[
     return poll, members
 
 
-def vote(poll_id: str, user_id: str, choice: int) -> str:
+def vote(poll_id: str, user_id: str, choice: int) -> VoteResult:
     with database() as connection:
         connection.execute("BEGIN IMMEDIATE")
         poll = connection.execute("SELECT closed, options FROM polls WHERE id = ?", (poll_id,)).fetchone()
         if not poll or poll["closed"]:
-            return "Опрос закрыт."
+            return VoteResult.CLOSED
         if not 0 <= choice < len(json.loads(poll["options"])):
-            return "Такого варианта ответа нет."
+            return VoteResult.INVALID_CHOICE
         member = connection.execute(
             "SELECT choice FROM poll_members WHERE poll_id = ? AND user_id = ?", (poll_id, user_id),
         ).fetchone()
         if not member:
-            return "Этот опрос вам недоступен."
+            return VoteResult.INELIGIBLE
         if member["choice"] is not None:
-            return "Ваш голос уже учтён."
+            return VoteResult.ALREADY_RECORDED
         connection.execute(
             "UPDATE poll_members SET choice = ? WHERE poll_id = ? AND user_id = ?", (choice, poll_id, user_id),
         )
-    return "Голос учтён. Спасибо!"
+    return VoteResult.ACCEPTED
 
 
 def close(poll_id: str) -> None:

@@ -242,6 +242,7 @@ class MaxBotTest(unittest.TestCase):
             mock.patch.object(b, "send_text", side_effect=[{}, b.urllib.error.HTTPError("", 403, "", None, None)]) as send,
             mock.patch.object(b, "ack_callback"),
             mock.patch.object(b, "answer_callback") as answer,
+            mock.patch.object(b, "request") as request,
             mock.patch.object(b.time, "sleep", side_effect=KeyboardInterrupt),
             mock.patch.object(b, "poll_recipients", return_value=({"82": "Сотрудник Один", "83": "Сотрудник Два"}, "combined")),
         ):
@@ -272,12 +273,29 @@ class MaxBotTest(unittest.TestCase):
                 self.assertEqual(send.call_args_list[0].args[0], {"user_id": 82})
                 first, second = [row[0][1] for row in send.call_args_list[0].args[2]]
                 b.sessions["122"] = b.Session(menu_message_id="current-menu")
-                b.handle(member, "", first, "vote-1", "poll-notification")
+                request.side_effect = [
+                    {"success": True}, b.urllib.error.HTTPError("", 403, "", None, None), {"success": True},
+                ]
+                b.handle(*b.extract_event({
+                    "update_type": "message_callback",
+                    "callback": {"user": {"user_id": 82}, "payload": first, "callback_id": "vote-1"},
+                    "message": {"recipient": {"chat_id": 122, "chat_type": "dialog"}, "body": {"mid": "poll-notification"}},
+                }))
                 answer.assert_called_with("vote-1", "Голос учтён. Спасибо!")
-                b.handle(member, "", second, "vote-2", "poll-notification")
+                request.assert_called_once_with("DELETE", "/messages", {"message_id": "poll-notification"})
+                b.handle(member, "", second, "vote-2", "older-notification")
                 answer.assert_called_with("vote-2", "Ваш голос уже учтён.")
+                self.assertEqual(request.call_args_list[1:], [
+                    mock.call("DELETE", "/messages", {"message_id": "older-notification"}),
+                    mock.call("PUT", "/messages", {"message_id": "older-notification"}, {
+                        "text": "Ваш голос уже учтён.", "attachments": [],
+                    }),
+                ])
+                b.handle(member, "", second, "vote-in-menu", "current-menu")
+                menu.assert_called_with(member, "Ваш голос уже учтён.", b.POLL_MENU_BUTTONS)
                 b.handle({"user_id": 99}, "", first, "foreign-vote", "forwarded-notification")
                 answer.assert_called_with("foreign-vote", "Этот опрос вам недоступен.")
+                self.assertEqual(request.call_count, 3)
 
                 b.sessions.clear()
                 b.handle(creator, "", f"poll_view:{poll_id}", "results")
