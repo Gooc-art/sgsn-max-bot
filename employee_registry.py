@@ -158,3 +158,8 @@ def comparison_rows() -> list[list[str]]:
 def registered_rows() -> list[list[str]]:
     header, *rows = comparison_rows()
     return [header, *(row for row in rows if row[1])]
+
+
+def roster_names() -> list[str]:
+    with database() as connection:
+        return [name for name, in connection.execute("SELECT full_name FROM roster")]

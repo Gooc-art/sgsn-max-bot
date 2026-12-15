@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -26,6 +27,7 @@ import employee_registry
 import gigachat
 import google_sheets
 import pdf_pages
+import polls
 import vacation_schedule
 from sud_export import COURTS, write_xlsx
 
@@ -44,6 +46,8 @@ ACCESS_ADMIN_USER_IDS = {
     if item.strip()
 }
 ALLOWED_USERS_FILE = Path(os.environ.get("SGSN_ALLOWED_USERS_FILE", "~/.config/sgsn-max-bot/allowed-users.json")).expanduser()
+POLL_ADMINS_FILE = Path("~/.config/sgsn-max-bot/poll-admin-user-ids").expanduser()
+POLL_MENU_BUTTONS = [[("К опросам", "polls"), ("🏠 Главное меню", "main")]]
 
 
 @dataclass
@@ -60,6 +64,14 @@ class PdfDocument:
 
 
 @dataclass
+class PollDraft:
+    owner: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    question: str = ""
+    options: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Session:
     step: str = ""
     prev_step: str = ""
@@ -71,6 +83,7 @@ class Session:
     consultation: Consultation | None = None
     employee_input: str = ""
     pdf_document: PdfDocument | None = None
+    poll_draft: PollDraft | None = None
 
 
 @dataclass
@@ -153,13 +166,16 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
     }
 
 
-def contact_keyboard() -> dict:
+def contact_keyboard(show_polls: bool = False) -> dict:
+    buttons = [
+        [{"type": "request_contact", "text": "📱 Поделиться контактом"}],
+        [{"type": "callback", "text": EMPLOYEE_ID_BUTTON[0], "payload": EMPLOYEE_ID_BUTTON[1]}],
+    ]
+    if show_polls:
+        buttons.append([{"type": "callback", "text": "Опросы", "payload": "polls"}])
     return {
         "type": "inline_keyboard",
-        "payload": {"buttons": [
-            [{"type": "request_contact", "text": "📱 Поделиться контактом"}],
-            [{"type": "callback", "text": EMPLOYEE_ID_BUTTON[0], "payload": EMPLOYEE_ID_BUTTON[1]}],
-        ]},
+        "payload": {"buttons": buttons},
     }
 
 
@@ -183,11 +199,14 @@ def send_text(target: dict, text: str, buttons: list[list[tuple[str, str]]] | No
 
 
 def send_contact_request(target: dict) -> None:
+    show_polls = normalize_user_id(target.get("user_id")) in poll_admin_ids()
     body = {
         "text": "Доступ закрыт. Нажмите кнопку и поделитесь контактом, заявка уйдет администратору.",
-        "attachments": [contact_keyboard()],
+        "attachments": [contact_keyboard(show_polls)],
     }
-    request("POST", "/messages", target_params(target), body)
+    response = request("POST", "/messages", target_params(target), body)
+    if show_polls:
+        sessions.setdefault(session_key(target), Session()).menu_message_id = message_id(response)
     time.sleep(0.55)
 
 
@@ -529,6 +548,221 @@ def pdf_worker() -> None:
                 print(f"PDF reply error: {type(exc).__name__}", file=sys.stderr)
 
 
+def poll_vote_buttons(poll_id: str, options: list[str]) -> list[list[tuple[str, str]]]:
+    return [[(option, f"poll_vote:{poll_id}:{index}")] for index, option in enumerate(options)]
+
+
+def poll_admin_ids() -> set[str]:
+    try:
+        ids = POLL_ADMINS_FILE.read_text(encoding="utf-8").split()
+    except FileNotFoundError:
+        return set()
+    return {user_id for user_id in ids if re.fullmatch(r"[1-9][0-9]{0,18}", user_id)}
+
+
+def poll_recipients() -> tuple[dict[str, str], str]:
+    name_key = employee_registry.name_key
+    admins = {user_id: f"MAX ID {user_id}" for user_id in poll_admin_ids()}
+    members = {}
+    assigned = set()
+    for name, user_id, status in employee_registry.comparison_rows()[1:]:
+        key = name_key(name)
+        if status == "Совпало по ФИО" and re.fullmatch(r"[1-9][0-9]{0,18}", user_id) and key not in assigned:
+            members[user_id] = name
+            assigned.add(key)
+    if not ditable.enabled():
+        return admins | members, "registry"
+
+    try:
+        client = ditable.Ditable()
+        table = client.find_table()
+        if not table:
+            raise RuntimeError("Employee table not found")
+        columns = {column["name"]: column["key"] for column in table["columns"]}
+        ids = columns["MAX ID"]
+        names = columns["ФИО"]
+        roster_names = employee_registry.roster_names()
+        roster = {name_key(name): name for name in roster_names}
+        counts = Counter(map(name_key, roster_names))
+        candidates = set()
+        for row in client.list_rows():
+            name = row.get("ФИО", row.get(names))
+            user_id = normalize_user_id(row.get("MAX ID", row.get(ids)))
+            if not isinstance(name, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", user_id):
+                continue
+            key = name_key(" ".join(name.split()))
+            if counts[key] == 1 and key not in assigned and user_id not in members:
+                candidates.add((user_id, key))
+        id_counts = Counter(user_id for user_id, _ in candidates)
+        name_counts = Counter(key for _, key in candidates)
+        for user_id, key in candidates:
+            if id_counts[user_id] == name_counts[key] == 1:
+                members[user_id] = roster[key]
+    except Exception as exc:
+        print(f"Poll Ditable read error: {type(exc).__name__}", file=sys.stderr)
+        return admins | members, "registry_only"
+    return admins | members, "combined"
+
+
+def poll_worker() -> None:
+    recovered = False
+    completed = None
+    while True:
+        try:
+            if not recovered:
+                polls.recover_notifications()
+                recovered = True
+            if completed:
+                polls.finish_notification(*completed)
+                completed = None
+            poll_id = polls.pending_audience()
+            if poll_id:
+                members, source = poll_recipients()
+                polls.set_audience(poll_id, members, source)
+            job = polls.claim_notification()
+            if job:
+                state = "sent"
+                try:
+                    response = send_text(
+                        {"user_id": int(job["user_id"])}, f"Новый опрос\n\n{job['question']}",
+                        poll_vote_buttons(job["id"], json.loads(job["options"])),
+                    )
+                    if response.get("success") is False:
+                        state = "failed"
+                except urllib.error.HTTPError as exc:
+                    state = "failed" if 400 <= exc.code < 500 else "unknown"
+                except Exception as exc:
+                    print(f"Poll delivery error: {type(exc).__name__}", file=sys.stderr)
+                    state = "unknown"
+                completed = (job["id"], job["user_id"], state)
+                continue
+        except Exception as exc:
+            print(f"Poll worker error: {type(exc).__name__}", file=sys.stderr)
+        time.sleep(5)
+
+
+def show_poll_list(target: dict, user_id: str, admin: bool, page: int = 0) -> None:
+    listed = polls.list_polls(user_id, admin, page)
+    buttons = [[("Создать опрос", "poll_new")]] if admin else []
+    for poll in listed[:polls.PAGE_SIZE]:
+        label = "Закрыт · " if poll["closed"] else ""
+        buttons.append([(label + poll["question"][:50], f"poll_view:{poll['id']}")])
+    navigation = []
+    if page:
+        navigation.append(("Назад", f"poll_list:{page - 1}"))
+    if len(listed) > polls.PAGE_SIZE:
+        navigation.append(("Дальше", f"poll_list:{page + 1}"))
+    if navigation:
+        buttons.append(navigation)
+    buttons.append([("🏠 Главное меню", "main")])
+    show_menu(target, "Опросы" if listed else "Опросов пока нет.", buttons)
+
+
+def show_poll(target: dict, poll_id: str, user_id: str, admin: bool, failures_page: int | None = None) -> None:
+    details = polls.details(poll_id, user_id, admin)
+    if not details:
+        show_menu(target, "Этот опрос вам недоступен.", POLL_MENU_BUTTONS)
+        return
+    poll, members = details
+    options = json.loads(poll["options"])
+    question = poll["question"]
+    if not admin:
+        choice = members[0]["choice"]
+        if poll["closed"]:
+            show_menu(target, f"{question}\n\nОпрос закрыт.", POLL_MENU_BUTTONS)
+        elif choice is not None:
+            show_menu(target, f"{question}\n\nВаш ответ — {options[choice]}.", POLL_MENU_BUTTONS)
+        else:
+            show_menu(target, question, poll_vote_buttons(poll_id, options) + POLL_MENU_BUTTONS)
+        return
+
+    failures = [member["full_name"] for member in members if member["delivery"] in {"failed", "unknown"}]
+    if failures_page is not None:
+        start = failures_page * 12
+        buttons = []
+        if failures_page:
+            buttons.append([("Предыдущие", f"poll_failures:{poll_id}:{failures_page - 1}")])
+        if start + 12 < len(failures):
+            buttons.append([("Следующие", f"poll_failures:{poll_id}:{failures_page + 1}")])
+        buttons.append([("К результатам", f"poll_view:{poll_id}")])
+        names = "\n".join(failures[start:start + 12]) or "Нет сотрудников на этой странице."
+        show_menu(target, f"Отправка не подтверждена у {len(failures)} сотрудников\n\n{names}", buttons)
+        return
+
+    votes = Counter(member["choice"] for member in members if member["choice"] is not None)
+    delivery = Counter(member["delivery"] for member in members)
+    lines = [question, "Опрос закрыт" if poll["closed"] else "Опрос открыт", ""]
+    lines.extend(f"{option} — {votes[index]}" for index, option in enumerate(options))
+    lines.append(f"Всего голосов — {votes.total()}")
+    if poll["audience_source"] is not None:
+        lines.extend([
+            "", f"Отправлено в MAX — {delivery['sent']} из {len(members)}",
+            f"Ожидают отправки — {delivery['pending'] + delivery['sending']}",
+            f"Отправка не подтверждена — {len(failures)}",
+        ])
+        if delivery["cancelled"]:
+            lines.append(f"Отменено при закрытии — {delivery['cancelled']}")
+        if poll["audience_source"] == "registry_only":
+            lines.append("DiTable был недоступен. Использован список бота.")
+    elif not poll["closed"]:
+        lines.extend(["", "Бот формирует список получателей."])
+    buttons = [[("Обновить результаты", f"poll_view:{poll_id}")]]
+    if failures:
+        buttons.append([("Кому не отправилось", f"poll_failures:{poll_id}:0")])
+    if not poll["closed"]:
+        buttons.append([("Закрыть опрос", f"poll_close:{poll_id}")])
+    show_menu(target, "\n".join(lines), buttons + POLL_MENU_BUTTONS)
+
+
+def handle_poll_menu(target: dict, sess: Session, action: str, text: str) -> None:
+    if not target.get("user_id") or (target.get("chat_id") and not target.get("_private_chat")):
+        send_text(target, "Откройте опросы в личном чате с ботом.")
+        return
+    user_id = normalize_user_id(target["user_id"])
+    admin = user_id in poll_admin_ids()
+    verb, _, value = action.partition(":")
+    draft = sess.poll_draft
+    if action and verb != "poll_publish":
+        sess.poll_draft = None
+    if verb in {"polls", "/polls", "poll_list"}:
+        show_poll_list(target, user_id, admin, int(value) if re.fullmatch(r"[0-9]{1,6}", value) else 0)
+    elif verb == "poll_view":
+        show_poll(target, value, user_id, admin)
+    elif not admin:
+        show_menu(target, "Управление опросами доступно администраторам опросов.", POLL_MENU_BUTTONS)
+    elif verb == "poll_close":
+        polls.close(value)
+        show_poll(target, value, user_id, admin)
+    elif verb == "poll_failures":
+        poll_id, _, page = value.partition(":")
+        if re.fullmatch(r"[0-9]{1,6}", page):
+            show_poll(target, poll_id, user_id, admin, int(page))
+    elif verb == "poll_new":
+        sess.poll_draft = PollDraft(user_id)
+        show_menu(target, "Напишите вопрос для сотрудников.", POLL_MENU_BUTTONS)
+    elif not draft or draft.owner != user_id:
+        show_menu(target, "Откройте «Опросы» и создайте новый опрос.", POLL_MENU_BUTTONS)
+    elif verb == "poll_publish":
+        if value == draft.id and draft.options:
+            polls.publish(draft.id, draft.question, draft.options)
+            sess.poll_draft = None
+            show_poll(target, draft.id, user_id, admin)
+    elif not draft.question:
+        if not text or len(text) > 400:
+            show_menu(target, "Введите вопрос длиной до 400 символов.", POLL_MENU_BUTTONS)
+            return
+        draft.question = text
+        show_menu(target, "Пришлите от двух до восьми вариантов ответа одним сообщением. Каждый вариант с новой строки.", POLL_MENU_BUTTONS)
+    elif not draft.options:
+        options = [line.strip() for line in text.splitlines() if line.strip()]
+        if not 2 <= len(options) <= 8 or max(map(len, options)) > 60 or len({o.casefold() for o in options}) != len(options):
+            show_menu(target, "Пришлите от двух до восьми разных вариантов, каждый с новой строки и до 60 символов.", POLL_MENU_BUTTONS)
+            return
+        draft.options = options
+        preview = "\n".join(["Предпросмотр", "", draft.question, "", *options, "", "После публикации бот разошлёт опрос сотрудникам."])
+        show_menu(target, preview, [[("Опубликовать и оповестить", f"poll_publish:{draft.id}")]] + POLL_MENU_BUTTONS)
+
+
 def main_buttons() -> list[list[tuple[str, str]]]:
     return [
         [("Административное производство", "administrative")],
@@ -536,6 +770,7 @@ def main_buttons() -> list[list[tuple[str, str]]]:
         [EMPLOYEE_ID_BUTTON],
         [("График отпусков", "vacation")],
         [("Вынуть листы из PDF", "pdf_extract")],
+        [("Опросы", "polls")],
     ]
 
 
@@ -648,7 +883,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
         except ValueError as error:
             sess.menu_message_id = message_id(send_text(target, str(error), EMPLOYEE_CANCEL_BUTTONS))
             return True
-        buttons = main_buttons() if is_allowed(target) else [[EMPLOYEE_ID_BUTTON]]
+        buttons = main_buttons() if is_allowed(target) else [[EMPLOYEE_ID_BUTTON], [("Опросы", "polls")]]
         result = f"Данные сохранены. ФИО совпало со списком.\nФИО: {name}\nВаш MAX ID: {user_id}"
         sess.menu_message_id = message_id(send_text(target, result, buttons))
     return True
@@ -886,12 +1121,33 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         processed_callbacks[callback_id] = now
     if handle_access_decision(target, action, callback_id, source_message_id):
         return
+    if callback_id and payload.startswith("poll_vote:"):
+        vote_match = re.fullmatch(r"poll_vote:([0-9a-f]{32}):([0-9])", payload)
+        if not vote_match or not target.get("user_id") or (target.get("chat_id") and not target.get("_private_chat")):
+            reply = "Откройте опрос в личном чате с ботом."
+        else:
+            reply = polls.vote(vote_match[1], normalize_user_id(target["user_id"]), int(vote_match[2]))
+        try:
+            answer_callback(callback_id, reply)
+        except Exception as exc:
+            print(f"Poll callback error: {type(exc).__name__}", file=sys.stderr)
+        return
     if handle_employee_registry(target, sess, text, payload, callback_id):
+        sess.poll_draft = None
         if sess.step == "pdf_extract":
             sess.step = ""
             sess.pdf_document = None
         return
-    if not is_allowed(target):
+    poll_action = ""
+    if text == "/polls" and not payload:
+        poll_action = text
+    elif callback_id and payload.partition(":")[0] in {
+        "polls", "poll_list", "poll_new", "poll_view", "poll_publish", "poll_close", "poll_failures",
+    }:
+        poll_action = payload
+    poll_input = sess.poll_draft and not (payload or callback_id or text.startswith("/"))
+    if not (poll_action or poll_input) and not is_allowed(target):
+        sess.poll_draft = None
         request_access(target)
         return
     if callback_id and source_message_id and not sess.menu_message_id:
@@ -902,6 +1158,14 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if callback_id:
         safe_ack_callback(callback_id)
         acked = True
+
+    if poll_action or poll_input:
+        sess.step = ""
+        sess.consultation = None
+        sess.pdf_document = None
+        handle_poll_menu(target, sess, poll_action, text)
+        return
+    sess.poll_draft = None
 
     if sess.step == "pdf_extract" and not (payload or callback_id or text.startswith("/")):
         handle_pdf_input(target, sess, text)
@@ -1060,6 +1324,7 @@ def main() -> int:
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
     threading.Thread(target=pdf_worker, daemon=True).start()
+    threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if ditable.enabled():
         threading.Thread(target=ditable.sync_forever, daemon=True).start()

@@ -227,11 +227,94 @@ class MaxBotTest(unittest.TestCase):
                         for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_extract"])
+        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_extract", "polls"])
         self.assertEqual(menus[1], ["month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_poll_publish_sends_to_the_audience_and_accepts_one_vote_from_notification(self):
+        creator = {"user_id": 81}
+        member = {"user_id": 82, "chat_id": 122, "_private_chat": True}
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "send_text", side_effect=[{}, b.urllib.error.HTTPError("", 403, "", None, None)]) as send,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "answer_callback") as answer,
+            mock.patch.object(b.time, "sleep", side_effect=KeyboardInterrupt),
+            mock.patch.object(b, "poll_recipients", return_value=({"82": "Сотрудник Один", "83": "Сотрудник Два"}, "combined")),
+        ):
+            tmp = b.Path(temp)
+            with (
+                mock.patch.object(b.polls, "DATABASE", tmp / "polls.sqlite3"),
+                mock.patch.object(b, "POLL_ADMINS_FILE", tmp / "poll-admin-user-ids"),
+                mock.patch.object(b.employee_registry, "DATABASE", tmp / "employees.sqlite3"),
+            ):
+                b.POLL_ADMINS_FILE.write_text("81\n", encoding="utf-8")
+                b.handle({"user_id": 42}, "", "poll_new", "non-poll-admin")
+                self.assertIn("администраторам опросов", menu.call_args.args[1])
+                b.handle(creator, "", "poll_new", "new")
+                b.handle(creator, "Когда провести планёрку?")
+                b.handle(creator, "09:00\n10:00")
+                self.assertIn("Предпросмотр", menu.call_args.args[1])
+                self.assertIsNone(b.polls.pending_audience())
+                send.assert_not_called()
+
+                publication = menu.call_args.args[2][0][0][1]
+                b.handle(creator, "", publication, "publish")
+                poll_id = b.polls.pending_audience()
+                self.assertIsNotNone(poll_id)
+                with self.assertRaises(KeyboardInterrupt):
+                    b.poll_worker()
+
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_args_list[0].args[0], {"user_id": 82})
+                first, second = [row[0][1] for row in send.call_args_list[0].args[2]]
+                b.sessions["122"] = b.Session(menu_message_id="current-menu")
+                b.handle(member, "", first, "vote-1", "poll-notification")
+                answer.assert_called_with("vote-1", "Голос учтён. Спасибо!")
+                b.handle(member, "", second, "vote-2", "poll-notification")
+                answer.assert_called_with("vote-2", "Ваш голос уже учтён.")
+                b.handle({"user_id": 99}, "", first, "foreign-vote", "forwarded-notification")
+                answer.assert_called_with("foreign-vote", "Этот опрос вам недоступен.")
+
+                b.sessions.clear()
+                b.handle(creator, "", f"poll_view:{poll_id}", "results")
+                result = menu.call_args.args[1]
+                self.assertIn("09:00 — 1", result)
+                self.assertIn("10:00 — 0", result)
+                self.assertIn("Отправлено в MAX — 1 из 2", result)
+                self.assertNotIn("Сотрудник Один", result)
+                b.handle(creator, "", f"poll_failures:{poll_id}:0", "failures")
+                self.assertIn("Сотрудник Два", menu.call_args.args[1])
+                b.handle({"user_id": 42}, "", f"poll_close:{poll_id}", "foreign-close")
+                self.assertFalse(b.polls.details(poll_id, "81", True)[0]["closed"])
+                b.handle(creator, "", f"poll_close:{poll_id}", "close")
+                b.handle({"user_id": 83}, "", second, "late-vote", "poll-notification")
+                answer.assert_called_with("late-vote", "Опрос закрыт.")
+
+    def test_poll_recipients_include_a_verified_ditable_only_employee(self):
+        ditable_only = "Петров Пётр Петрович"
+        local = "Иванов Иван Иванович"
+        with (
+            mock.patch.object(b, "poll_admin_ids", return_value={"81"}),
+            mock.patch.object(b.employee_registry, "comparison_rows", return_value=[[], [local, "82", "Совпало по ФИО"]]),
+            mock.patch.object(b.employee_registry, "roster_names", return_value=[local, ditable_only]),
+            mock.patch.object(b.ditable, "enabled", return_value=True),
+            mock.patch.object(b.ditable, "Ditable") as client,
+        ):
+            client.return_value.find_table.return_value = {
+                "columns": [{"name": "ФИО", "key": "name"}, {"name": "MAX ID", "key": "id"}],
+            }
+            client.return_value.list_rows.return_value = [
+                {"name": "Петров Петр Петрович", "id": "83"},
+                {"ФИО": local, "MAX ID": "84"},
+                {"ФИО": "Сидоров Иван Петрович", "MAX ID": "85"},
+            ]
+            recipients, source = b.poll_recipients()
+        self.assertEqual(source, "combined")
+        self.assertEqual(recipients, {"81": "MAX ID 81", "82": local, "83": ditable_only})
 
     def test_pdf_button_accepts_max_upload_and_queues_pages_in_requested_order(self):
         attachment = {
@@ -637,6 +720,7 @@ class MaxBotTest(unittest.TestCase):
             mock.patch.object(b.employee_registry, "DATABASE", b.Path(temp) / "employees.sqlite3"),
             mock.patch.object(b, "show_menu", side_effect=show_menu),
             mock.patch.object(b, "send_text", side_effect=send_text),
+            mock.patch.object(b.polls, "list_polls", return_value=[]),
         ):
             with mock.patch.object(b, "ack_callback"):
                 with mock.patch.object(b, "start_job", side_effect=lambda *args: b.Job("j1", target, args[1], args[2], args[3], b.Path("out"))):
@@ -974,8 +1058,9 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 5)
+        self.assertEqual(thread_cls.call_count, 6)
         thread_cls.assert_any_call(target=b.pdf_worker, daemon=True)
+        thread_cls.assert_any_call(target=b.poll_worker, daemon=True)
         thread_cls.assert_any_call(target=b.vacation_reminder_worker, daemon=True)
 
     def test_vacation_reminder_sends_to_approved_employee_once_and_retries(self):
