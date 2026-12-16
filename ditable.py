@@ -24,10 +24,11 @@ def enabled() -> bool:
 
 
 class Ditable:
-    def __init__(self) -> None:
-        self.api_token = os.environ.get("SGSN_DITABLE_API_TOKEN", "").strip()
+    def __init__(self, api_token: str | None = None) -> None:
+        self.api_token = (api_token if api_token is not None else os.environ.get("SGSN_DITABLE_API_TOKEN", "")).strip()
         self.access_token = ""
         self.base_path = ""
+        self.base_uuid = ""
         self.gateway = False
 
     def request(self, method: str, path: str, token: str, body: dict | None = None) -> dict:
@@ -47,6 +48,7 @@ class Ditable:
         data = self.request("GET", "/api/v2.1/dtable/app-access-token/", self.api_token)
         base_uuid = data["dtable_uuid"]
         uuid.UUID(base_uuid)
+        self.base_uuid = base_uuid
         self.gateway = data.get("use_api_gateway") is True
         api_path = "/api-gateway/api/v2" if self.gateway else "/dtable-server/api/v1"
         self.base_path = f"{api_path}/dtables/{base_uuid}"
@@ -83,12 +85,13 @@ class Ditable:
             raise ValueError("The DITABLE employee table needs the three text columns")
         return table
 
-    def list_rows(self) -> list[dict]:
+    def list_rows(self, table_name: str | None = None) -> list[dict]:
         rows = []
         seen_ids = set()
         while True:
             query = urllib.parse.urlencode({
-                "table_name": TABLE_NAME, "start": len(rows), "limit": PAGE_SIZE, "convert_keys": "true",
+                "table_name": TABLE_NAME if table_name is None else table_name,
+                "start": len(rows), "limit": PAGE_SIZE, "convert_keys": "true",
             })
             page = self.base_request("GET", f"/rows/?{query}")["rows"]
             ids = {row["_id"] for row in page}

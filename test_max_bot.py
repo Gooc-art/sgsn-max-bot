@@ -234,11 +234,60 @@ class MaxBotTest(unittest.TestCase):
                         for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_tools", "polls"])
+        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_tools", "polls", "inspector"])
         self.assertEqual(menus[1], ["case_lookup", "case_watches", "period_current", "month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_inspector_cabinet_requires_identity_and_delivers_only_to_its_private_chat(self):
+        target = {"user_id": 42}
+        tasks = queue.Queue()
+        assigned = [b.inspector_registry.InspectorObject("Мой объект", "ООО Пример", "Строительство", ())]
+        reports = []
+
+        def capture_report(recipient, path, _caption):
+            with zipfile.ZipFile(path) as workbook:
+                reports.append((recipient, workbook.read("xl/worksheets/sheet1.xml").decode()))
+
+        with (
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "send_text") as reply,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "inspector_queue", tasks),
+            mock.patch.object(b.inspector_registry, "confirmed_name") as confirmed,
+            mock.patch.object(b.inspector_registry, "connect"),
+            mock.patch.object(b.inspector_registry, "load_objects", return_value=assigned) as load_objects,
+            mock.patch.object(b, "upload_and_send_file", side_effect=capture_report),
+        ):
+            b.handle(target, "", "inspector", "cabinet")
+            self.assertIn([("Мои объекты", "inspector_objects")], menu.call_args.args[2])
+            self.assertIn([("Мои проверки", "inspector_checks")], menu.call_args.args[2])
+            b.handle({"user_id": 42, "chat_id": 200}, "", "inspector_objects", "group")
+            self.assertIn("личном чате", reply.call_args.args[1])
+            confirmed.return_value = None
+            b.handle(target, "", "inspector_objects", "no-id")
+            self.assertIn([b.EMPLOYEE_ID_BUTTON], menu.call_args.args[2])
+            self.assertTrue(tasks.empty())
+            confirmed.return_value = "Иванов Иван Иванович"
+            b.handle(target, "", "inspector_objects", "my-objects")
+            task = tasks.get_nowait()
+            with mock.patch.object(tasks, "get", side_effect=[task, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.inspector_worker()
+
+            self.assertIn("Мой объект", menu.call_args.args[1])
+            b.handle(target, "", "inspector_checks", "my-checks")
+            task = tasks.get_nowait()
+            with mock.patch.object(tasks, "get", side_effect=[task, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.inspector_worker()
+
+        self.assertEqual(load_objects.call_args.args[1], "Иванов Иван Иванович")
+        self.assertEqual(menu.call_args.args[0], target)
+        self.assertEqual(reports[0][0], target)
+        self.assertIn("Мой объект", reports[0][1])
+        self.assertIn("Программа отсутствует", reports[0][1])
 
     def test_week_export_is_shared_and_remains_available_after_restart(self):
         b.ADMINISTRATIVE_USERS_FILE.write_text("42\n81\n", encoding="utf-8")
@@ -1348,7 +1397,8 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 9)
+        self.assertEqual(thread_cls.call_count, 11)
+        self.assertEqual(thread_cls.call_args_list.count(mock.call(target=b.inspector_worker, daemon=True)), 2)
         thread_cls.assert_any_call(target=b.report_delivery_worker, daemon=True)
         thread_cls.assert_any_call(target=b.pdf_worker, daemon=True)
         thread_cls.assert_any_call(target=b.case_lookup_worker, daemon=True)

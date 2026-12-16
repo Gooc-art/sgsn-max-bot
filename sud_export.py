@@ -14,7 +14,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 
 COURTS = {
@@ -274,27 +274,37 @@ def col_name(n: int) -> str:
     return name
 
 
-def write_xlsx(path: Path, rows: list[list[str]], extra_sheets: list[tuple[str, list[list[str]]]] | None = None) -> None:
-    widths = [28, 12, 28, 13, 24, 45, 24, 90, 28, 90, 90, 28, 55, 16]
+def write_xlsx(
+    path: Path, rows: list[list[str]], extra_sheets: list[tuple[str, list[list[str]]]] | None = None,
+    *, column_widths: list[int] | None = None, hyperlink_column: int | None = None,
+) -> None:
+    widths = column_widths or [28, 12, 28, 13, 24, 45, 24, 90, 28, 90, 90, 28, 55, 16]
 
-    def sheet_xml(sheet_rows: list[list[str]]) -> str:
+    def sheet_xml(sheet_rows: list[list[str]]) -> tuple[str, list[str]]:
         row_xmls = []
+        links = []
+        link_refs = []
         for r, row in enumerate(sheet_rows, 1):
             cells = []
             for c, value in enumerate(row, 1):
                 ref = f"{col_name(c)}{r}"
                 style = 2 if r == 1 else 1
+                if r > 1 and c == hyperlink_column and value.startswith("https://"):
+                    links.append(value)
+                    link_refs.append(f'<hyperlink ref="{ref}" r:id="rId{len(links)}"/>')
+                    value = "Открыть программу"
                 cells.append(f'<c r="{ref}" s="{style}" t="inlineStr"><is><t>{escape(value or "")}</t></is></c>')
             height = ' ht="36" customHeight="1"' if r == 1 else ' ht="54" customHeight="1"'
             row_xmls.append(f'<row r="{r}"{height}>{"".join(cells)}</row>')
         cols = "".join(f'<col min="{i}" max="{i}" width="{width}" customWidth="1"/>' for i, width in enumerate(widths, 1))
-        last_ref = f"{col_name(len(HEADERS))}{len(sheet_rows)}"
+        last_ref = f"{col_name(len(column_widths or HEADERS))}{len(sheet_rows)}"
+        hyperlinks = f"<hyperlinks>{''.join(link_refs)}</hyperlinks>" if link_refs else ""
         return f'''<?xml version="1.0" encoding="UTF-8"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
 <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
 <sheetFormatPr defaultRowHeight="54"/><cols>{cols}</cols><sheetData>{''.join(row_xmls)}</sheetData>
-<autoFilter ref="A1:{last_ref}"/><pageMargins left="0.3" right="0.3" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>
-</worksheet>'''
+<autoFilter ref="A1:{last_ref}"/>{hyperlinks}<pageMargins left="0.3" right="0.3" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>
+</worksheet>''', links
 
     sheets = [("Report", rows), *(extra_sheets or [])]
     workbook_sheets = "".join(f'<sheet name="{escape(name)}" sheetId="{i}" r:id="rId{i}"/>' for i, (name, _) in enumerate(sheets, 1))
@@ -323,7 +333,17 @@ def write_xlsx(path: Path, rows: list[list[str]], extra_sheets: list[tuple[str, 
         z.writestr("xl/_rels/workbook.xml.rels", f'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{workbook_rels}<Relationship Id="rId{len(sheets)+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
         z.writestr("xl/styles.xml", styles)
         for i, (_, sheet_rows) in enumerate(sheets, 1):
-            z.writestr(f"xl/worksheets/sheet{i}.xml", sheet_xml(sheet_rows))
+            sheet, links = sheet_xml(sheet_rows)
+            z.writestr(f"xl/worksheets/sheet{i}.xml", sheet)
+            if links:
+                relationships = "".join(
+                    f'<Relationship Id="rId{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target={quoteattr(link)} TargetMode="External"/>'
+                    for index, link in enumerate(links, 1)
+                )
+                z.writestr(
+                    f"xl/worksheets/_rels/sheet{i}.xml.rels",
+                    f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{relationships}</Relationships>',
+                )
 
 
 def write_html(path: Path, rows: list[list[str]]) -> None:

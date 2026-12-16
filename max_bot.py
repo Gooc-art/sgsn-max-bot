@@ -28,6 +28,7 @@ import ditable
 import employee_registry
 import gigachat
 import google_sheets
+import inspector_registry
 import pdf_pages
 import polls
 import vacation_schedule
@@ -99,6 +100,14 @@ class CaseLookup:
 
 
 @dataclass
+class InspectorRequest:
+    user_id: str
+    name: str
+    report: bool
+    objects: list[inspector_registry.InspectorObject] | None = None
+
+
+@dataclass
 class Session:
     step: str = ""
     prev_step: str = ""
@@ -114,6 +123,7 @@ class Session:
     poll_draft: PollDraft | None = None
     case_lookup: CaseLookup | None = None
     case_choices: dict[str, tuple[str, case_search.Match]] = field(default_factory=dict)
+    inspector_request: InspectorRequest | None = None
 
 
 @dataclass
@@ -138,6 +148,7 @@ report_delivery_queue: queue.Queue[Job] = queue.Queue()
 consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
 pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument | PdfMerge, list[int]]] = queue.Queue(maxsize=4)
 case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
+inspector_queue: queue.Queue[tuple[dict, Session, InspectorRequest]] = queue.Queue(maxsize=4)
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("Получить ID", "employee_id")
 EMPLOYEE_CANCEL_BUTTONS = [[("Отмена", "employee_cancel")]]
@@ -913,9 +924,118 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
         [("Работа с PDF", "pdf_tools")],
         [("Опросы", "polls")],
     ]
+    if not target.get("chat_id") or target.get("_private_chat"):
+        buttons.append([("Кабинет инспектора", "inspector")])
     if can_access_administrative(target):
         buttons.insert(0, [ADMINISTRATIVE_BUTTON])
     return buttons
+
+
+def inspector_buttons() -> list[list[tuple[str, str]]]:
+    return [[("Мои объекты", "inspector_objects")], [("Мои проверки", "inspector_checks")], [("🏠 Главное меню", "main")]]
+
+
+def show_inspector_objects(target: dict, objects: list[inspector_registry.InspectorObject], page: int = 0) -> None:
+    page_size = 5
+    page = min(page, max(0, (len(objects) - 1) // page_size))
+    start = page * page_size
+    if not objects:
+        show_menu(target, "В реестре пока нет объектов с вашим ФИО в поле ответственного инспектора.", inspector_buttons())
+        return
+    lines = [f"Мои объекты — {len(objects)}"]
+    for index, obj in enumerate(objects[start:start + page_size], start=1 + start):
+        lines.extend(["", f"{index}. {obj.name[:350]}"])
+        if obj.organization:
+            lines.append(f"Организация — {obj.organization[:180]}")
+        if obj.status:
+            lines.append(f"Статус — {obj.status[:100]}")
+    pages = []
+    if page:
+        pages.append(("Предыдущие", f"inspector_page:{page - 1}"))
+    if start + page_size < len(objects):
+        pages.append(("Следующие", f"inspector_page:{page + 1}"))
+    buttons = [[("Мои проверки", "inspector_checks")], nav_buttons("inspector")]
+    show_menu(target, "\n".join(lines), ([pages] if pages else []) + buttons)
+
+
+def handle_inspector(target: dict, sess: Session, action: str) -> None:
+    if target.get("chat_id") and not target.get("_private_chat"):
+        send_text(target, "Откройте кабинет инспектора в личном чате с ботом.")
+        return
+    if not is_allowed(target):
+        return
+    sess.step = ""
+    sess.consultation = None
+    if action == "inspector":
+        sess.inspector_request = None
+        show_menu(target, "Кабинет инспектора", inspector_buttons())
+        return
+    user_id = normalize_user_id(target["user_id"])
+    name = inspector_registry.confirmed_name(user_id)
+    if not name:
+        sess.inspector_request = None
+        show_menu(target, "Для кабинета привяжите ФИО к своему MAX ID через «Получить ID».", [[EMPLOYEE_ID_BUTTON], nav_buttons("inspector")])
+        return
+    pending = sess.inspector_request
+    if pending and pending.user_id == user_id and pending.objects is None:
+        send_text(target, "Запрос уже выполняется.")
+        return
+    if action.startswith("inspector_page:"):
+        page = action.partition(":")[2]
+        if pending and pending.user_id == user_id and pending.name == name and pending.objects is not None and re.fullmatch(r"\d{1,5}", page):
+            show_inspector_objects(target, pending.objects, int(page))
+            return
+        action = "inspector_objects"
+    request = InspectorRequest(user_id, name, action == "inspector_checks")
+    sess.inspector_request = request
+    safe_show_menu(target, "Собираю свод проверок. Это может занять несколько минут." if request.report else "Загружаю ваши объекты.", [nav_buttons("inspector")])
+    try:
+        inspector_queue.put_nowait((target, sess, request))
+    except queue.Full:
+        sess.inspector_request = None
+        show_menu(target, "Сейчас реестр занят. Попробуйте через минуту.", inspector_buttons())
+
+
+def inspector_worker() -> None:
+    while True:
+        target, sess, inspector = inspector_queue.get()
+
+        def can_deliver() -> bool:
+            return (
+                sess.inspector_request is inspector and is_allowed(target)
+                and inspector_registry.confirmed_name(inspector.user_id) == inspector.name
+            )
+
+        try:
+            if not can_deliver():
+                continue
+            client = inspector_registry.connect()
+            objects = inspector_registry.load_objects(client, inspector.name)
+            if not inspector.report or not objects:
+                with menu_lock:
+                    if can_deliver():
+                        inspector.objects = objects
+                        show_inspector_objects(target, objects)
+                continue
+            rows = inspector_registry.check_rows(client, objects)
+            with tempfile.TemporaryDirectory(prefix="sgsn-inspector-") as temp:
+                path = Path(temp) / "inspector-checks.xlsx"
+                write_xlsx(path, rows, column_widths=[52, 33, 22, 27, 38, 32, 25, 48], hyperlink_column=7)
+                if can_deliver():
+                    upload_and_send_file(target, path, f"Мои проверки. Объектов в своде — {len(objects)}.")
+            with menu_lock:
+                if can_deliver():
+                    safe_show_menu(target, "Свод проверок готов.", inspector_buttons())
+        except Exception as exc:
+            print(f"Inspector registry error: {type(exc).__name__}", file=sys.stderr)
+            with menu_lock:
+                if sess.inspector_request is inspector and is_allowed(target):
+                    message = str(exc) if isinstance(exc, inspector_registry.RegistryError) else "Не удалось получить данные ДиТейбла. Попробуйте чуть позже."
+                    safe_show_menu(target, message, inspector_buttons())
+        finally:
+            if sess.inspector_request is inspector and (inspector.report or inspector.objects is None):
+                sess.inspector_request = None
+            inspector_queue.task_done()
 
 
 def handle_vacation(target: dict, sess: Session, action: str) -> None:
@@ -1483,6 +1603,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
     if handle_employee_registry(target, sess, text, payload, callback_id):
         sess.poll_draft = None
+        sess.inspector_request = None
         if sess.step in {"pdf_extract", "pdf_compress", "pdf_merge", "case_lookup"}:
             sess.step = ""
             sess.pdf_document = None
@@ -1515,6 +1636,10 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if callback_id:
         safe_ack_callback(callback_id)
         acked = True
+
+    inspector_action = action in {"inspector", "inspector_objects", "inspector_checks"} or action.startswith("inspector_page:")
+    if not inspector_action:
+        sess.inspector_request = None
 
     if administrative_request and not administrative_allowed:
         text = "Раздел «Административное производство» доступен сотрудникам с разрешением в личном чате с ботом."
@@ -1571,6 +1696,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if not callback_id:
             sess.menu_message_id = None
         show_menu(target, "Главное меню", main_buttons(target))
+    elif inspector_action:
+        handle_inspector(target, sess, action)
     elif action == "administrative":
         if sess.step == "consultant":
             sess.step = ""
@@ -1742,6 +1869,8 @@ def main() -> int:
     threading.Thread(target=pdf_worker, daemon=True).start()
     threading.Thread(target=case_lookup_worker, daemon=True).start()
     threading.Thread(target=case_tracking_worker, daemon=True).start()
+    for _ in range(2):
+        threading.Thread(target=inspector_worker, daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if ditable.enabled():
