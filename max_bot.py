@@ -7,6 +7,7 @@ import mimetypes
 import os
 import queue
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -33,6 +35,7 @@ import pdf_pages
 import polls
 import vacation_schedule
 import weekly_reports
+from inspector_pdf import write_inspector_pdf
 from sud_export import COURTS, write_xlsx
 
 
@@ -103,7 +106,7 @@ class CaseLookup:
 class InspectorRequest:
     user_id: str
     name: str
-    report: bool
+    period: inspector_registry.Period | None = None
     objects: list[inspector_registry.InspectorObject] | None = None
 
 
@@ -532,12 +535,25 @@ def request_access(target: dict) -> None:
 
 
 def upload_and_send_file(target: dict, path: Path, caption: str) -> None:
-    upload = request("POST", "/uploads", {"type": "file"})
-    payload = multipart_upload(upload["url"], path)
-    body = {"text": caption, "attachments": [{"type": "file", "payload": payload}]}
+    upload_and_send_files(target, [path], caption)
+
+
+def upload_and_send_files(
+    target: dict, paths: list[Path], caption: str, *, can_deliver: Callable[[], bool] | None = None,
+) -> None:
+    attachments = []
+    for path in paths:
+        if can_deliver is not None and not can_deliver():
+            return
+        upload = request("POST", "/uploads", {"type": "file"})
+        payload = multipart_upload(upload["url"], path)
+        attachments.append({"type": "file", "payload": payload})
+    body = {"text": caption, "attachments": attachments}
     delays = (1, 2, 4, 8, 16)
     for delay in delays:
         time.sleep(delay)
+        if can_deliver is not None and not can_deliver():
+            return
         try:
             request("POST", "/messages", target_params(target), body)
             time.sleep(0.55)
@@ -935,14 +951,36 @@ def inspector_buttons() -> list[list[tuple[str, str]]]:
     return [[("Мои объекты", "inspector_objects")], [("Мои проверки", "inspector_checks")], [("🏠 Главное меню", "main")]]
 
 
-def show_inspector_objects(target: dict, objects: list[inspector_registry.InspectorObject], page: int = 0) -> None:
+def show_inspector_periods(target: dict, kind: str, year: int) -> None:
+    periods = inspector_registry.periods(kind, year)
+    options = [
+        (period.label if kind == "year" else period.label.rsplit(" ", 1)[0], f"inspector_report:{kind}:{year}:{index}")
+        for index, period in enumerate(periods)
+    ]
+    columns = 3 if kind == "month" else 2
+    buttons = [options[index:index + columns] for index in range(0, len(options), columns)]
+    years = [
+        (f"{arrow} {other}", f"inspector_period:{kind}:{other}")
+        for other, arrow in ((year - 1, "←"), (year + 1, "→"))
+        if date.min.year <= other <= date.max.year
+    ]
+    show_menu(target, f"Мои проверки — {year}\nВыберите период.", [
+        *buttons, years, nav_buttons("inspector_checks"),
+    ])
+
+
+def show_inspector_objects(
+    target: dict, objects: list[inspector_registry.InspectorObject], page: int = 0, *, notice: str = "",
+) -> None:
     page_size = 5
     page = min(page, max(0, (len(objects) - 1) // page_size))
     start = page * page_size
     if not objects:
-        show_menu(target, "В реестре пока нет объектов с вашим ФИО в поле ответственного инспектора.", inspector_buttons())
+        safe_show_menu(target, "В реестре пока нет объектов с вашим ФИО в поле ответственного инспектора.", inspector_buttons())
         return
     lines = [f"Мои объекты — {len(objects)}"]
+    if notice:
+        lines.append(notice)
     for index, obj in enumerate(objects[start:start + page_size], start=1 + start):
         lines.extend(["", f"{index}. {obj.name[:350]}"])
         if obj.organization:
@@ -955,7 +993,7 @@ def show_inspector_objects(target: dict, objects: list[inspector_registry.Inspec
     if start + page_size < len(objects):
         pages.append(("Следующие", f"inspector_page:{page + 1}"))
     buttons = [[("Мои проверки", "inspector_checks")], nav_buttons("inspector")]
-    show_menu(target, "\n".join(lines), ([pages] if pages else []) + buttons)
+    safe_show_menu(target, "\n".join(lines), ([pages] if pages else []) + buttons)
 
 
 def handle_inspector(target: dict, sess: Session, action: str) -> None:
@@ -977,18 +1015,40 @@ def handle_inspector(target: dict, sess: Session, action: str) -> None:
         show_menu(target, "Для кабинета привяжите ФИО к своему MAX ID через «Получить ID».", [[EMPLOYEE_ID_BUTTON], nav_buttons("inspector")])
         return
     pending = sess.inspector_request
+    if action == "inspector_checks":
+        sess.inspector_request = None
+        year = datetime.now(ZoneInfo("Asia/Yekaterinburg")).year
+        options = [(label, f"inspector_period:{kind}:{year}") for kind, label in inspector_registry.PERIOD_LABELS.items()]
+        show_menu(target, "Мои проверки\nВыберите период для отчёта.", [options[:2], options[2:], nav_buttons("inspector")])
+        return
+    period = None
+    if action.startswith(("inspector_period:", "inspector_report:")):
+        match = re.fullmatch(r"inspector_(period|report):(month|quarter|half|year):(\d{1,4})(?::(\d{1,2}))?", action)
+        if not match or not int(match[3]):
+            return
+        kind, year = match[2], int(match[3])
+        if match[1] == "period" and match[4] is None:
+            sess.inspector_request = None
+            show_inspector_periods(target, kind, year)
+            return
+        options = inspector_registry.periods(kind, year)
+        if match[1] != "report" or match[4] is None or int(match[4]) >= len(options):
+            return
+        period = options[int(match[4])]
     if pending and pending.user_id == user_id and pending.objects is None:
-        send_text(target, "Запрос уже выполняется.")
         return
     if action.startswith("inspector_page:"):
         page = action.partition(":")[2]
         if pending and pending.user_id == user_id and pending.name == name and pending.objects is not None and re.fullmatch(r"\d{1,5}", page):
             show_inspector_objects(target, pending.objects, int(page))
             return
-        action = "inspector_objects"
-    request = InspectorRequest(user_id, name, action == "inspector_checks")
+    request = InspectorRequest(user_id, name, period)
     sess.inspector_request = request
-    safe_show_menu(target, "Собираю свод проверок. Это может занять несколько минут." if request.report else "Загружаю ваши объекты.", [nav_buttons("inspector")])
+    progress = (
+        f"Готовлю Excel и PDF. {period.label}. Это может занять несколько минут."
+        if period else "Загружаю ваши объекты и готовлю Excel и PDF."
+    )
+    safe_show_menu(target, progress, [nav_buttons("inspector")])
     try:
         inspector_queue.put_nowait((target, sess, request))
     except queue.Full:
@@ -999,41 +1059,68 @@ def handle_inspector(target: dict, sess: Session, action: str) -> None:
 def inspector_worker() -> None:
     while True:
         target, sess, inspector = inspector_queue.get()
+        objects = None
+        period = inspector.period
 
         def can_deliver() -> bool:
-            return (
-                sess.inspector_request is inspector and is_allowed(target)
-                and inspector_registry.confirmed_name(inspector.user_id) == inspector.name
-            )
+            if sess.inspector_request is not inspector or not is_allowed(target):
+                return False
+            try:
+                return inspector_registry.confirmed_name(inspector.user_id) == inspector.name
+            except sqlite3.Error:
+                return False
 
         try:
             if not can_deliver():
                 continue
             client = inspector_registry.connect()
             objects = inspector_registry.load_objects(client, inspector.name)
-            if not inspector.report or not objects:
-                with menu_lock:
-                    if can_deliver():
-                        inspector.objects = objects
-                        show_inspector_objects(target, objects)
+            if period:
+                rows, undated = inspector_registry.checks_in_period(inspector_registry.check_rows(client, objects), period)
+                title = f"Мои проверки · {period.label}"
+                caption = f"{title}\nПроверок в отчёте — {len(rows) - 1}."
+                if undated:
+                    caption += f"\nСтрок без определённого периода — {undated}."
+                stem = f"inspections_{period.start}_{period.end}"
+                widths = [52, 33, 18, 30, 40, 35, 25, 45]
+            else:
+                rows = inspector_registry.object_rows(objects)
+                title = "Мои объекты"
+                caption = f"{title} · {len(objects)}"
+                stem = "inspector-objects"
+                widths = [8, 65, 38, 27, 18]
+            if not can_deliver():
                 continue
-            rows = inspector_registry.check_rows(client, objects)
-            with tempfile.TemporaryDirectory(prefix="sgsn-inspector-") as temp:
-                path = Path(temp) / "inspector-checks.xlsx"
-                write_xlsx(path, rows, column_widths=[52, 33, 22, 27, 38, 32, 25, 48], hyperlink_column=7)
-                if can_deliver():
-                    upload_and_send_file(target, path, f"Мои проверки. Объектов в своде — {len(objects)}.")
+            if period or objects:
+                with tempfile.TemporaryDirectory(prefix="sgsn-inspector-") as temp:
+                    path = Path(temp) / stem
+                    xlsx, pdf = path.with_suffix(".xlsx"), path.with_suffix(".pdf")
+                    write_xlsx(
+                        xlsx, rows, column_widths=widths, hyperlink_column=7 if period else None,
+                        sheet_name=period.label if period else title,
+                    )
+                    write_inspector_pdf(pdf, rows, caption, widths, hyperlink_column=7 if period else None)
+                    if can_deliver():
+                        upload_and_send_files(target, [xlsx, pdf], caption, can_deliver=can_deliver)
             with menu_lock:
                 if can_deliver():
-                    safe_show_menu(target, "Свод проверок готов.", inspector_buttons())
+                    if period:
+                        safe_show_menu(target, "Кабинет инспектора", inspector_buttons())
+                    else:
+                        inspector.objects = objects
+                        show_inspector_objects(target, objects)
         except Exception as exc:
             print(f"Inspector registry error: {type(exc).__name__}", file=sys.stderr)
             with menu_lock:
-                if sess.inspector_request is inspector and is_allowed(target):
-                    message = str(exc) if isinstance(exc, inspector_registry.RegistryError) else "Не удалось получить данные ДиТейбла. Попробуйте чуть позже."
-                    safe_show_menu(target, message, inspector_buttons())
+                if can_deliver():
+                    message = str(exc) if isinstance(exc, inspector_registry.RegistryError) else "Не удалось подготовить отчёт. Попробуйте чуть позже."
+                    if objects and not period:
+                        inspector.objects = objects
+                        show_inspector_objects(target, objects, notice=message)
+                    else:
+                        safe_show_menu(target, message, inspector_buttons())
         finally:
-            if sess.inspector_request is inspector and (inspector.report or inspector.objects is None):
+            if sess.inspector_request is inspector and inspector.objects is None:
                 sess.inspector_request = None
             inspector_queue.task_done()
 
@@ -1637,7 +1724,9 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         safe_ack_callback(callback_id)
         acked = True
 
-    inspector_action = action in {"inspector", "inspector_objects", "inspector_checks"} or action.startswith("inspector_page:")
+    inspector_action = action in {"inspector", "inspector_objects", "inspector_checks"} or action.startswith((
+        "inspector_page:", "inspector_period:", "inspector_report:",
+    ))
     if not inspector_action:
         sess.inspector_request = None
 

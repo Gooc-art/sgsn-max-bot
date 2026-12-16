@@ -7,8 +7,10 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -22,17 +24,41 @@ ORGANIZATION_TABLE = "Организация"
 INSPECTOR_COLUMN = "Ответсвеный инспектор"
 PROGRAM_COLUMN = "Программа проведения проверки"
 MAX_PROGRAM_BYTES = 64 * 1024 * 1024
+OBJECT_HEADERS = ["№", "Объект", "Организация", "Статус строительства", "Программ проверок"]
 CHECK_HEADERS = [
     "Объект", "Организация", "Мероприятие", "Дата события по программе", "Плановый срок проверки",
     "Программа", "Ссылка на программу", "Примечание",
 ]
-TERM = re.compile(
-    r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b|\b[ivx1-4]+\s+квартал\w*|"
+MONTHS = (
+    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+)
+MONTHS_GENITIVE = (
+    "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+)
+ROMAN = ("I", "II", "III", "IV")
+PERIOD_LABELS = {"month": "Месяц", "quarter": "Квартал", "half": "Полугодие", "year": "Год"}
+MONTH_NUMBER = {
+    name.casefold(): index for names in (MONTHS, MONTHS_GENITIVE) for index, name in enumerate(names, 1)
+}
+MONTH_PATTERN = "|".join(MONTH_NUMBER)
+DATE = re.compile(
+    rf"\b(?:(?P<day>\d{{1,2}})[./-](?P<month>\d{{1,2}})[./-](?P<year>\d{{4}}|\d{{2}})"
+    rf"|(?P<text_day>\d{{1,2}})\s+(?P<text_month>{MONTH_PATTERN})\s+(?P<text_year>\d{{4}}))\b",
+    re.I,
+)
+RELATIVE_TERM = re.compile(
     r"\b(?:в\s+течение|не\s+(?:позднее|ранее)|со\s+дня|с\s+момента)\b|"
     r"\b\d+\s*(?:(?:рабочих|календарных)\s+)?(?:дн\w*|суток|недел\w*|месяц\w*)",
     re.I,
 )
-DATE = re.compile(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b")
+CALENDAR_TERM = re.compile(
+    rf"\b(?:(?P<number>iv|iii|ii|i|[1-4])(?:-?[йые])?\s+(?P<unit>квартал\w*|полугоди\w*)"
+    rf"|(?P<name>{MONTH_PATTERN}))\s+(?P<year>\d{{4}})\b",
+    re.I,
+)
+YEAR_TERM = re.compile(r"\b(\d{4})\s*(?:год(?:а|у|ом)?|г)\.?", re.I)
 
 
 class RegistryError(ValueError):
@@ -51,6 +77,13 @@ class InspectorObject:
     organization: str
     status: str
     programs: tuple[Program, ...]
+
+
+@dataclass(frozen=True)
+class Period:
+    start: date
+    end: date
+    label: str
 
 
 @dataclass(frozen=True)
@@ -76,6 +109,85 @@ class Check:
     stage: str
     event_date: str
     term: str
+
+
+def periods(kind: str, year: int) -> list[Period]:
+    if kind == "month":
+        labels = MONTHS
+    elif kind in {"quarter", "half"}:
+        labels = tuple(f"{number} {PERIOD_LABELS[kind].lower()}" for number in ROMAN[:4 if kind == "quarter" else 2])
+    else:
+        return [Period(date(year, 1, 1), date(year, 12, 31), f"{year} год")]
+    size = 12 // len(labels)
+    return [
+        Period(date(year, month - size + 1, 1), date(year, month, monthrange(year, month)[1]), f"{label} {year}")
+        for month, label in zip(range(size, 13, size), labels)
+    ]
+
+
+def dated_window(text: str) -> Period | None:
+    matches = list(DATE.finditer(text))
+    dates = []
+    for match in matches:
+        year = int(match["year"] or match["text_year"])
+        if match["year"] and len(match["year"]) == 2:
+            year += 2000
+        month = int(match["month"]) if match["month"] else MONTH_NUMBER[match["text_month"].casefold()]
+        try:
+            dates.append(date(year, month, int(match["day"] or match["text_day"])))
+        except ValueError:
+            return None
+    if len(dates) == 1:
+        return Period(dates[0], dates[0], "")
+    if len(dates) == 2 and dates[0] <= dates[1]:
+        separator = text[matches[0].end():matches[1].start()]
+        if re.fullmatch(r"\s*(?:г\.?\s*)?(?:[–—-]|по|до)\s*", separator, re.I):
+            return Period(dates[0], dates[1], "")
+    return None
+
+
+def calendar_window(text: str) -> Period | None:
+    normalized = unicodedata.normalize("NFKC", text)
+    if match := CALENDAR_TERM.search(normalized):
+        year = int(match["year"])
+        if not year:
+            return None
+        if match["name"]:
+            return periods("month", year)[MONTH_NUMBER[match["name"].casefold()] - 1]
+        number = match["number"].upper()
+        index = int(number) - 1 if number.isdigit() else ROMAN.index(number)
+        options = periods("quarter" if match["unit"].casefold().startswith("квартал") else "half", year)
+        return options[index] if index < len(options) else None
+    if match := YEAR_TERM.fullmatch(normalized.strip()):
+        if year := int(match[1]):
+            return periods("year", year)[0]
+    return None
+
+
+def checks_in_period(rows: list[list[str]], period: Period) -> tuple[list[list[str]], int]:
+    included = [rows[0]]
+    undated = 0
+    for row in rows[1:]:
+        event, term = row[3:5]
+        has_date = DATE.search(term) is not None
+        window = dated_window(term) if has_date else calendar_window(term)
+        note = ""
+        if window is None and not has_date and RELATIVE_TERM.search(term):
+            window = dated_window(event) or calendar_window(event)
+            note = "Отобрано по дате события. Срок проверки зависит от события."
+        if window is None:
+            undated += 1
+        elif window.start <= period.end and period.start <= window.end:
+            included.append([*row[:-1], " ".join(filter(None, (row[-1], note)))])
+    return included, undated
+
+
+def object_rows(objects: list[InspectorObject]) -> list[list[str]]:
+    return [
+        OBJECT_HEADERS,
+        *[[str(index), obj.name, obj.organization, obj.status, str(len(obj.programs))]
+          for index, obj in enumerate(objects, 1)],
+    ]
 
 
 def confirmed_name(user_id: str) -> str | None:
@@ -267,8 +379,9 @@ def planned_checks(layout: bytes) -> list[Check]:
         event = " ".join(event_lines).strip()
         term = " ".join(term_lines).strip()
         checks.append(Check(
-            f"Проверка № {index}", event if DATE.search(event) and len(event) <= 160 else "",
-            term if TERM.search(term) and len(term) <= 320 else "",
+            f"Проверка № {index}",
+            event if len(event) <= 160 and (DATE.search(event) or calendar_window(event)) else "",
+            term if len(term) <= 320 and (DATE.search(term) or calendar_window(term) or RELATIVE_TERM.search(term)) else "",
         ))
     return checks
 

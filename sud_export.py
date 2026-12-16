@@ -276,7 +276,7 @@ def col_name(n: int) -> str:
 
 def write_xlsx(
     path: Path, rows: list[list[str]], extra_sheets: list[tuple[str, list[list[str]]]] | None = None,
-    *, column_widths: list[int] | None = None, hyperlink_column: int | None = None,
+    *, column_widths: list[int] | None = None, hyperlink_column: int | None = None, sheet_name: str = "Report",
 ) -> None:
     widths = column_widths or [28, 12, 28, 13, 24, 45, 24, 90, 28, 90, 90, 28, 55, 16]
 
@@ -286,6 +286,7 @@ def write_xlsx(
         link_refs = []
         for r, row in enumerate(sheet_rows, 1):
             cells = []
+            lines = 1
             for c, value in enumerate(row, 1):
                 ref = f"{col_name(c)}{r}"
                 style = 2 if r == 1 else 1
@@ -294,8 +295,11 @@ def write_xlsx(
                     link_refs.append(f'<hyperlink ref="{ref}" r:id="rId{len(links)}"/>')
                     value = "Открыть программу"
                 cells.append(f'<c r="{ref}" s="{style}" t="inlineStr"><is><t>{escape(value or "")}</t></is></c>')
-            height = ' ht="36" customHeight="1"' if r == 1 else ' ht="54" customHeight="1"'
-            row_xmls.append(f'<row r="{r}"{height}>{"".join(cells)}</row>')
+                if column_widths and c <= len(widths):
+                    lines = max(lines, len(textwrap.wrap(value or "", width=max(1, widths[c - 1] - 2))))
+            height = 36 if r == 1 else 54
+            height = min(409, max(height, 14 * lines + 5))
+            row_xmls.append(f'<row r="{r}" ht="{height}" customHeight="1">{"".join(cells)}</row>')
         cols = "".join(f'<col min="{i}" max="{i}" width="{width}" customWidth="1"/>' for i, width in enumerate(widths, 1))
         last_ref = f"{col_name(len(column_widths or HEADERS))}{len(sheet_rows)}"
         hyperlinks = f"<hyperlinks>{''.join(link_refs)}</hyperlinks>" if link_refs else ""
@@ -306,8 +310,8 @@ def write_xlsx(
 <autoFilter ref="A1:{last_ref}"/>{hyperlinks}<pageMargins left="0.3" right="0.3" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>
 </worksheet>''', links
 
-    sheets = [("Report", rows), *(extra_sheets or [])]
-    workbook_sheets = "".join(f'<sheet name="{escape(name)}" sheetId="{i}" r:id="rId{i}"/>' for i, (name, _) in enumerate(sheets, 1))
+    sheets = [(sheet_name, rows), *(extra_sheets or [])]
+    workbook_sheets = "".join(f'<sheet name={quoteattr(name)} sheetId="{i}" r:id="rId{i}"/>' for i, (name, _) in enumerate(sheets, 1))
     workbook_rels = "".join(
         f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>'
         for i in range(1, len(sheets) + 1)

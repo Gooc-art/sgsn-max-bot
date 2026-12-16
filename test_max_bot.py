@@ -246,9 +246,12 @@ class MaxBotTest(unittest.TestCase):
         assigned = [b.inspector_registry.InspectorObject("Мой объект", "ООО Пример", "Строительство", ())]
         reports = []
 
-        def capture_report(recipient, path, _caption):
-            with zipfile.ZipFile(path) as workbook:
-                reports.append((recipient, workbook.read("xl/worksheets/sheet1.xml").decode()))
+        def capture_report(recipient, paths, caption, *, can_deliver):
+            self.assertTrue(can_deliver())
+            self.assertEqual([path.suffix for path in paths], [".xlsx", ".pdf"])
+            self.assertTrue(paths[1].read_bytes().startswith(b"%PDF-"))
+            with zipfile.ZipFile(paths[0]) as workbook:
+                reports.append((recipient, caption, workbook.read("xl/worksheets/sheet1.xml").decode()))
 
         with (
             mock.patch.object(b, "show_menu") as menu,
@@ -258,7 +261,8 @@ class MaxBotTest(unittest.TestCase):
             mock.patch.object(b.inspector_registry, "confirmed_name") as confirmed,
             mock.patch.object(b.inspector_registry, "connect"),
             mock.patch.object(b.inspector_registry, "load_objects", return_value=assigned) as load_objects,
-            mock.patch.object(b, "upload_and_send_file", side_effect=capture_report),
+            mock.patch.object(b, "write_inspector_pdf", side_effect=lambda path, *_args, **_kwargs: path.write_bytes(b"%PDF-")),
+            mock.patch.object(b, "upload_and_send_files", side_effect=capture_report),
         ):
             b.handle(target, "", "inspector", "cabinet")
             self.assertIn([("Мои объекты", "inspector_objects")], menu.call_args.args[2])
@@ -277,7 +281,18 @@ class MaxBotTest(unittest.TestCase):
                     b.inspector_worker()
 
             self.assertIn("Мой объект", menu.call_args.args[1])
+            b.handle(target, "", "inspector_page:0", "objects-page")
+            self.assertTrue(tasks.empty())
+            self.assertEqual(len(reports), 1)
             b.handle(target, "", "inspector_checks", "my-checks")
+            self.assertEqual(
+                [button[0] for row in menu.call_args.args[2][:2] for button in row],
+                ["Месяц", "Квартал", "Полугодие", "Год"],
+            )
+            b.handle(target, "", "inspector_period:quarter:2027", "quarters")
+            self.assertIn(("II квартал", "inspector_report:quarter:2027:1"), menu.call_args.args[2][0])
+            self.assertTrue(tasks.empty())
+            b.handle(target, "", "inspector_report:quarter:2027:1", "check-report")
             task = tasks.get_nowait()
             with mock.patch.object(tasks, "get", side_effect=[task, KeyboardInterrupt]):
                 with self.assertRaises(KeyboardInterrupt):
@@ -286,8 +301,32 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(load_objects.call_args.args[1], "Иванов Иван Иванович")
         self.assertEqual(menu.call_args.args[0], target)
         self.assertEqual(reports[0][0], target)
-        self.assertIn("Мой объект", reports[0][1])
-        self.assertIn("Программа отсутствует", reports[0][1])
+        self.assertIn("Мой объект", reports[0][2])
+        self.assertIn("Статус строительства", reports[0][2])
+        self.assertEqual(reports[1][0], target)
+        self.assertIn("II квартал 2027", reports[1][1])
+        self.assertIn("Строк без определённого периода — 1", reports[1][1])
+        self.assertNotIn("Мой объект", reports[1][2])
+
+    def test_inspector_files_share_one_max_message(self):
+        target = {"user_id": 42}
+        paths = [b.Path("objects.xlsx"), b.Path("objects.pdf")]
+        with (
+            mock.patch.object(b, "request", side_effect=[{"url": "https://upload.test/1"}, {"url": "https://upload.test/2"}, {}]) as req,
+            mock.patch.object(b, "multipart_upload", side_effect=[{"token": "xlsx"}, {"token": "pdf"}]),
+            mock.patch.object(b.time, "sleep"),
+        ):
+            b.upload_and_send_files(target, paths, "Мои объекты")
+        self.assertEqual(req.call_args_list, [
+            mock.call("POST", "/uploads", {"type": "file"}),
+            mock.call("POST", "/uploads", {"type": "file"}),
+            mock.call("POST", "/messages", target, {
+                "text": "Мои объекты", "attachments": [
+                    {"type": "file", "payload": {"token": "xlsx"}},
+                    {"type": "file", "payload": {"token": "pdf"}},
+                ],
+            }),
+        ])
 
     def test_week_export_is_shared_and_remains_available_after_restart(self):
         b.ADMINISTRATIVE_USERS_FILE.write_text("42\n81\n", encoding="utf-8")

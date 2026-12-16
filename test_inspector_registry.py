@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 from xml.etree import ElementTree
@@ -11,6 +12,31 @@ from sud_export import write_xlsx
 
 
 class InspectorRegistryTest(unittest.TestCase):
+    def test_inspection_report_uses_calendar_period_overlap_and_preserves_relative_terms(self):
+        def row(stage, term, event=""):
+            return ["Объект", "Организация", stage, event, term, "", "", ""]
+
+        rows = [
+            registry.CHECK_HEADERS,
+            row("Явный срок", "с 31.03.2027 по 01.04.2027", "01.03.2027"),
+            row("По событию", "10 рабочих дней", "15 апреля 2027"),
+            row("План квартала", "II квартал 2027 г."),
+            row("План месяца", "Апрель 2027"),
+            row("Событие позже", "15.03.2027", "01.04.2027"),
+            row("По событию позже", "не позднее 5 рабочих дней", "01.07.2027"),
+            row("Не хватает даты", "10 рабочих дней"),
+            row("Неверная дата", "31.04.2027", "01.04.2027"),
+        ]
+        period = registry.periods("quarter", 2027)[1]
+        self.assertEqual((period.start, period.end), (date(2027, 4, 1), date(2027, 6, 30)))
+        included, undated = registry.checks_in_period(rows, period)
+        self.assertEqual([item[2] for item in included[1:]], ["Явный срок", "По событию", "План квартала", "План месяца"])
+        self.assertIn("по дате события", included[2][-1])
+        self.assertEqual(undated, 2)
+        self.assertEqual(registry.periods("month", 2028)[1].end, date(2028, 2, 29))
+        self.assertEqual(registry.periods("half", 2027)[1].start, date(2027, 7, 1))
+        self.assertEqual(registry.periods("year", 2027)[0].end, date(2027, 12, 31))
+
     def test_only_unique_confirmed_registration_and_own_assignments_are_used(self):
         inspector = "Воробьёв Виктор Сергеевич"
         with tempfile.TemporaryDirectory() as temp:
