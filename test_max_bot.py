@@ -265,8 +265,8 @@ class MaxBotTest(unittest.TestCase):
             mock.patch.object(b, "upload_and_send_files", side_effect=capture_report),
         ):
             b.handle(target, "", "inspector", "cabinet")
-            self.assertIn([("Мои объекты", "inspector_objects")], menu.call_args.args[2])
-            self.assertIn([("Мои проверки", "inspector_checks")], menu.call_args.args[2])
+            self.assertIn([("🏢 Мои объекты", "inspector_objects")], menu.call_args.args[2])
+            self.assertIn([("📋 Мои проверки", "inspector_checks")], menu.call_args.args[2])
             b.handle({"user_id": 42, "chat_id": 200}, "", "inspector_objects", "group")
             self.assertIn("личном чате", reply.call_args.args[1])
             confirmed.return_value = None
@@ -378,7 +378,7 @@ class MaxBotTest(unittest.TestCase):
                 b.handle(second, "", "period_current", "period-again")
                 b.handle(second, "", f"court:{court}", "court-again")
                 self.assertIn("Выгрузка уже готова", menu.call_args.args[1])
-                self.assertEqual(menu.call_args.args[2][0], [("Получить готовую", "week_download")])
+                self.assertEqual(menu.call_args.args[2][0], [("📥 Получить готовую", "week_download")])
                 b.handle(second, "", "week_download", "download")
                 saved_job = deliveries.get_nowait()
                 with mock.patch.object(deliveries, "get", side_effect=[saved_job, KeyboardInterrupt]):
@@ -497,7 +497,7 @@ class MaxBotTest(unittest.TestCase):
             self.assertEqual(find.call_args.args[0], "5-123/2026")
             self.assertIn("Ноябрьский городской суд", menu.call_args.args[1])
             card = b.keyboard(menu.call_args.args[2])["payload"]["buttons"][0][0]
-            self.assertEqual(card, {"type": "link", "text": "Открыть карточку", "url": link})
+            self.assertEqual(card, {"type": "link", "text": "📄 Открыть карточку", "url": link})
             self.assertIsNone(b.sessions["42"].case_lookup)
 
     def test_case_watch_button_requires_an_authorized_card_and_supports_unsubscribe(self):
@@ -712,7 +712,7 @@ class MaxBotTest(unittest.TestCase):
             mock.patch.object(b, "upload_and_send_file") as upload,
         ):
             b.handle(target, "", "pdf_tools", "pdf-tools")
-            self.assertIn([("Сжать PDF", "pdf_compress")], menu.call_args.args[2])
+            self.assertIn([("🗜️ Сжать PDF", "pdf_compress")], menu.call_args.args[2])
             b.handle(target, "", "pdf_compress", "compress")
             self.assertIn("один PDF-файл", menu.call_args.args[1])
             for compresses in (True, False):

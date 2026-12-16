@@ -54,7 +54,7 @@ ACCESS_ADMIN_USER_IDS = {
 }
 ALLOWED_USERS_FILE = Path(os.environ.get("SGSN_ALLOWED_USERS_FILE", "~/.config/sgsn-max-bot/allowed-users.json")).expanduser()
 ADMINISTRATIVE_USERS_FILE = Path("~/.config/sgsn-max-bot/administrative-user-ids").expanduser()
-ADMINISTRATIVE_BUTTON = ("Административное производство", "administrative")
+ADMINISTRATIVE_BUTTON = ("⚖️ Административное производство", "administrative")
 ADMINISTRATIVE_ACTIONS = {
     "administrative", "/month", "month", "/week", "week", "/period", "period",
     "period_current", "period_custom", "choose_court", "run_confirm", "/status", "status", "cancel", "/weekly_here", "case_lookup",
@@ -65,7 +65,10 @@ REPORT_FILES = (
     ("report.xlsx", "Excel-отчет"), ("report.pdf", "PDF-версия"), ("report.html", "HTML-отчет"), ("report.csv", "CSV-данные"),
 )
 POLL_ADMINS_FILE = Path("~/.config/sgsn-max-bot/poll-admin-user-ids").expanduser()
-POLL_MENU_BUTTONS = [[("К опросам", "polls"), ("🏠 Главное меню", "main")]]
+POLLS_BUTTON = ("📊 Опросы", "polls")
+POLL_MENU_BUTTONS = [[("📊 К опросам", "polls"), ("🏠 Главное меню", "main")]]
+INSPECTOR_CHECKS_BUTTON = ("📋 Мои проверки", "inspector_checks")
+WEEK_DOWNLOAD_BUTTON = ("📥 Получить готовую", "week_download")
 
 
 @dataclass
@@ -153,8 +156,8 @@ pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument | PdfMerge, list[int]]] 
 case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
 inspector_queue: queue.Queue[tuple[dict, Session, InspectorRequest]] = queue.Queue(maxsize=4)
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
-EMPLOYEE_ID_BUTTON = ("Получить ID", "employee_id")
-EMPLOYEE_CANCEL_BUTTONS = [[("Отмена", "employee_cancel")]]
+EMPLOYEE_ID_BUTTON = ("🪪 Получить ID", "employee_id")
+EMPLOYEE_CANCEL_BUTTONS = [[("❌ Отмена", "employee_cancel")]]
 EMPLOYEE_ID_HINT = "Чтобы попасть в список сотрудников, нажмите «Получить ID» и введите ФИО."
 menu_lock = threading.RLock()
 processed_callbacks: dict[str, float] = {}
@@ -223,7 +226,7 @@ def contact_keyboard(show_polls: bool = False, show_administrative: bool = False
         [{"type": "callback", "text": EMPLOYEE_ID_BUTTON[0], "payload": EMPLOYEE_ID_BUTTON[1]}],
     ]
     if show_polls:
-        buttons.append([{"type": "callback", "text": "Опросы", "payload": "polls"}])
+        buttons.append([{"type": "callback", "text": POLLS_BUTTON[0], "payload": POLLS_BUTTON[1]}])
     if show_administrative:
         buttons.append([{"type": "callback", "text": ADMINISTRATIVE_BUTTON[0], "payload": ADMINISTRATIVE_BUTTON[1]}])
     return {
@@ -624,7 +627,12 @@ def handle_pdf_input(target: dict, sess: Session, text: str) -> None:
 
 
 def pdf_tool_buttons() -> list[list[tuple[str, str]]]:
-    return [[("Вынуть листы из PDF", "pdf_extract")], [("Склеить PDF", "pdf_merge")], [("Сжать PDF", "pdf_compress")], [("🏠 Главное меню", "main")]]
+    return [
+        [("✂️ Вынуть листы из PDF", "pdf_extract")],
+        [("📎 Склеить PDF", "pdf_merge")],
+        [("🗜️ Сжать PDF", "pdf_compress")],
+        [("🏠 Главное меню", "main")],
+    ]
 
 
 def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
@@ -647,10 +655,10 @@ def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
         return
     task.files = files
     text = f"Добавлено файлов — {len(files)}. "
-    buttons = [[("Начать заново", "pdf_merge")], nav_buttons("pdf_tools")]
+    buttons = [[("🔄 Начать заново", "pdf_merge")], nav_buttons("pdf_tools")]
     if len(files) >= 2:
         text += "Пришлите ещё PDF или нажмите «Склеить»."
-        buttons.insert(0, [("Склеить", "pdf_merge_run")])
+        buttons.insert(0, [("📎 Склеить", "pdf_merge_run")])
     else:
         text += "Пришлите ещё PDF. Нужно минимум два файла."
     show_menu(target, text, buttons)
@@ -812,15 +820,15 @@ def poll_worker() -> None:
 
 def show_poll_list(target: dict, user_id: str, admin: bool, page: int = 0) -> None:
     listed = polls.list_polls(user_id, admin, page)
-    buttons = [[("Создать опрос", "poll_new")]] if admin else []
+    buttons = [[("➕ Создать опрос", "poll_new")]] if admin else []
     for poll in listed[:polls.PAGE_SIZE]:
         label = "Закрыт · " if poll["closed"] else ""
         buttons.append([(label + poll["question"][:50], f"poll_view:{poll['id']}")])
     navigation = []
     if page:
-        navigation.append(("Назад", f"poll_list:{page - 1}"))
+        navigation.append(("⬅️ Назад", f"poll_list:{page - 1}"))
     if len(listed) > polls.PAGE_SIZE:
-        navigation.append(("Дальше", f"poll_list:{page + 1}"))
+        navigation.append(("➡️ Дальше", f"poll_list:{page + 1}"))
     if navigation:
         buttons.append(navigation)
     buttons.append([("🏠 Главное меню", "main")])
@@ -850,10 +858,10 @@ def show_poll(target: dict, poll_id: str, user_id: str, admin: bool, failures_pa
         start = failures_page * 12
         buttons = []
         if failures_page:
-            buttons.append([("Предыдущие", f"poll_failures:{poll_id}:{failures_page - 1}")])
+            buttons.append([("⬅️ Предыдущие", f"poll_failures:{poll_id}:{failures_page - 1}")])
         if start + 12 < len(failures):
-            buttons.append([("Следующие", f"poll_failures:{poll_id}:{failures_page + 1}")])
-        buttons.append([("К результатам", f"poll_view:{poll_id}")])
+            buttons.append([("➡️ Следующие", f"poll_failures:{poll_id}:{failures_page + 1}")])
+        buttons.append([("📊 К результатам", f"poll_view:{poll_id}")])
         names = "\n".join(failures[start:start + 12]) or "Нет сотрудников на этой странице."
         show_menu(target, f"Отправка не подтверждена у {len(failures)} сотрудников\n\n{names}", buttons)
         return
@@ -875,11 +883,11 @@ def show_poll(target: dict, poll_id: str, user_id: str, admin: bool, failures_pa
             lines.append("DiTable был недоступен. Использован список бота.")
     elif not poll["closed"]:
         lines.extend(["", "Бот формирует список получателей."])
-    buttons = [[("Обновить результаты", f"poll_view:{poll_id}")]]
+    buttons = [[("🔄 Обновить результаты", f"poll_view:{poll_id}")]]
     if failures:
-        buttons.append([("Кому не отправилось", f"poll_failures:{poll_id}:0")])
+        buttons.append([("⚠️ Кому не отправилось", f"poll_failures:{poll_id}:0")])
     if not poll["closed"]:
-        buttons.append([("Закрыть опрос", f"poll_close:{poll_id}")])
+        buttons.append([("🔒 Закрыть опрос", f"poll_close:{poll_id}")])
     show_menu(target, "\n".join(lines), buttons + POLL_MENU_BUTTONS)
 
 
@@ -929,26 +937,26 @@ def handle_poll_menu(target: dict, sess: Session, action: str, text: str) -> Non
             return
         draft.options = options
         preview = "\n".join(["Предпросмотр", "", draft.question, "", *options, "", "После публикации бот разошлёт опрос сотрудникам."])
-        show_menu(target, preview, [[("Опубликовать и оповестить", f"poll_publish:{draft.id}")]] + POLL_MENU_BUTTONS)
+        show_menu(target, preview, [[("📣 Опубликовать и оповестить", f"poll_publish:{draft.id}")]] + POLL_MENU_BUTTONS)
 
 
 def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
     buttons = [
-        [("Онлайн консультант", "consultant")],
+        [("💬 Онлайн консультант", "consultant")],
         [EMPLOYEE_ID_BUTTON],
-        [("График отпусков", "vacation")],
-        [("Работа с PDF", "pdf_tools")],
-        [("Опросы", "polls")],
+        [("🏖️ График отпусков", "vacation")],
+        [("📄 Работа с PDF", "pdf_tools")],
+        [POLLS_BUTTON],
     ]
     if not target.get("chat_id") or target.get("_private_chat"):
-        buttons.append([("Кабинет инспектора", "inspector")])
+        buttons.append([("🏗️ Кабинет инспектора", "inspector")])
     if can_access_administrative(target):
         buttons.insert(0, [ADMINISTRATIVE_BUTTON])
     return buttons
 
 
 def inspector_buttons() -> list[list[tuple[str, str]]]:
-    return [[("Мои объекты", "inspector_objects")], [("Мои проверки", "inspector_checks")], [("🏠 Главное меню", "main")]]
+    return [[("🏢 Мои объекты", "inspector_objects")], [INSPECTOR_CHECKS_BUTTON], [("🏠 Главное меню", "main")]]
 
 
 def show_inspector_periods(target: dict, kind: str, year: int) -> None:
@@ -989,10 +997,10 @@ def show_inspector_objects(
             lines.append(f"Статус — {obj.status[:100]}")
     pages = []
     if page:
-        pages.append(("Предыдущие", f"inspector_page:{page - 1}"))
+        pages.append(("⬅️ Предыдущие", f"inspector_page:{page - 1}"))
     if start + page_size < len(objects):
-        pages.append(("Следующие", f"inspector_page:{page + 1}"))
-    buttons = [[("Мои проверки", "inspector_checks")], nav_buttons("inspector")]
+        pages.append(("➡️ Следующие", f"inspector_page:{page + 1}"))
+    buttons = [[INSPECTOR_CHECKS_BUTTON], nav_buttons("inspector")]
     safe_show_menu(target, "\n".join(lines), ([pages] if pages else []) + buttons)
 
 
@@ -1237,7 +1245,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
         if is_allowed(target):
             buttons = main_buttons(target)
         else:
-            buttons = [[EMPLOYEE_ID_BUTTON], [("Опросы", "polls")]]
+            buttons = [[EMPLOYEE_ID_BUTTON], [POLLS_BUTTON]]
             if can_access_administrative(target):
                 buttons.insert(0, [ADMINISTRATIVE_BUTTON])
         result = f"Данные сохранены. ФИО совпало со списком.\nФИО: {name}\nВаш MAX ID: {user_id}"
@@ -1247,8 +1255,8 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
 
 def administrative_buttons() -> list[list[tuple[str, str]]]:
     return [
-        [("Найти дело по номеру", "case_lookup")],
-        [("Мои подписки на дела", "case_watches")],
+        [("🔍 Найти дело по номеру", "case_lookup")],
+        [("🔔 Мои подписки на дела", "case_watches")],
         [("📆 Выгрузка текущей недели", "period_current")],
         [("📊 Выгрузка за месяц", "month")],
         [("📅 Выбрать период", "period"), ("📌 Статус выгрузки", "status")],
@@ -1294,10 +1302,10 @@ def case_lookup_worker() -> None:
                 result = case_search.find(lookup.number, datetime.now(timezone))
                 text = case_search.format_result(lookup.number, result)
                 for i, match in enumerate(result.matches, start=1):
-                    label = "Открыть карточку" if len(result.matches) == 1 else f"Открыть карточку {i}"
+                    label = "📄 Открыть карточку" if len(result.matches) == 1 else f"📄 Открыть карточку {i}"
                     token = uuid.uuid4().hex[:16]
                     choices[token] = (lookup.number, match)
-                    follow = "Следить за делом" if len(result.matches) == 1 else f"Следить за делом {i}"
+                    follow = "🔔 Следить за делом" if len(result.matches) == 1 else f"🔔 Следить за делом {i}"
                     buttons.append([(label, match.url), (follow, f"case_watch:{token}")])
             except Exception as exc:
                 print(f"Court case lookup error: {type(exc).__name__}", file=sys.stderr)
@@ -1322,12 +1330,12 @@ def show_case_watches(target: dict, page: int = 0, notice: str = "") -> None:
         lines.append("Мои подписки на дела")
     for i, watch in enumerate(watches[:case_tracking.PAGE_SIZE], start=page * case_tracking.PAGE_SIZE + 1):
         lines.append(f"{i}. № {watch['number']} — {court_name(watch['host'])}")
-        buttons.append([(f"Карточка {i}", watch["url"]), (f"Отписаться {i}", f"case_unwatch:{watch['id']}")])
+        buttons.append([(f"📄 Карточка {i}", watch["url"]), (f"🔕 Отписаться {i}", f"case_unwatch:{watch['id']}")])
     pages = []
     if page:
-        pages.append(("Предыдущие", f"case_watches:{page - 1}"))
+        pages.append(("⬅️ Предыдущие", f"case_watches:{page - 1}"))
     if len(watches) > case_tracking.PAGE_SIZE:
-        pages.append(("Следующие", f"case_watches:{page + 1}"))
+        pages.append(("➡️ Следующие", f"case_watches:{page + 1}"))
     if pages:
         buttons.append(pages)
     show_menu(target, "\n".join(lines), [*buttons, nav_buttons("administrative")])
@@ -1347,7 +1355,7 @@ def case_tracking_worker() -> None:
                     case_tracking.delete_notification(notice["id"])
                     continue
                 try:
-                    response = send_text(target, notice["text"], [[("Открыть карточку", notice["url"])]])
+                    response = send_text(target, notice["text"], [[("📄 Открыть карточку", notice["url"])]])
                     if response.get("success") is not False:
                         case_tracking.delete_notification(notice["id"])
                 except urllib.error.HTTPError as exc:
@@ -1439,7 +1447,7 @@ def show_confirm(target: dict, sess: Session) -> None:
         text = f"Выгрузка уже готова\n{period}\nСобрана {completed:%d.%m.%Y в %H:%M}. Записей — {saved.rows}."
         if saved.partial:
             text += "\nПри сборе были ошибки. Подробности в логе выгрузки."
-        buttons = [[("Получить готовую", "week_download")], [("Собрать заново", "week_refresh")], *confirm_buttons()[1:]]
+        buttons = [[WEEK_DOWNLOAD_BUTTON], [("🔄 Собрать заново", "week_refresh")], *confirm_buttons()[1:]]
         show_menu(target, text, buttons)
     else:
         show_menu(target, f"Проверьте параметры:\n{period}", confirm_buttons())
@@ -1595,7 +1603,7 @@ def worker() -> None:
             if not can_access_administrative(job.target):
                 job.status = "cancelled"
                 continue
-            safe_show_menu(job.target, f"Выгрузка не завершилась: {job.error[:1000]}", [[("Статус выгрузки", "status")], [("Главное меню", "main")]])
+            safe_show_menu(job.target, f"Выгрузка не завершилась: {job.error[:1000]}", [[("📌 Статус выгрузки", "status")], [("🏠 Главное меню", "main")]])
             log = job.outdir / "run_log.csv"
             if log.exists():
                 try:
@@ -1861,7 +1869,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             if job.status == "done" and weekly_reports.find(OUTPUT_ROOT, job.date_from, job.date_to, job.court, set(COURTS)):
                 sess.date_from, sess.date_to, sess.court = job.date_from, job.date_to, job.court
                 sess.step = "confirm"
-                buttons.insert(0, [("Получить готовую", "week_download")])
+                buttons.insert(0, [WEEK_DOWNLOAD_BUTTON])
             show_menu(target, f"Последняя задача: {job.status}. Суд: {court_name(job.court)}. Записей: {job.rows}. Ошибка: {job.error or '-'}", buttons)
     elif action == "consultant":
         if not gigachat.AUTH_KEY:
