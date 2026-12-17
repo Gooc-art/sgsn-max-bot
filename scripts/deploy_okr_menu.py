@@ -109,18 +109,37 @@ def live_viewers(env: dict[str, str]) -> set[str]:
     return set(users)
 
 
-def check_function(body: bytes, expected: int) -> None:
-    request = urllib.request.Request(FUNCTION_URL, data=body, headers={
-        "Origin": ORIGIN, "Content-Type": "text/plain;charset=UTF-8",
-    })
+def function_response(body: bytes, *, origin: bool = True) -> tuple[int, str | None, str]:
+    headers = {"Content-Type": "text/plain;charset=UTF-8"}
+    if origin:
+        headers["Origin"] = ORIGIN
+    request = urllib.request.Request(FUNCTION_URL, data=body, headers=headers)
     try:
         with OPENER.open(request, timeout=15) as response:
-            status, origin = response.status, response.headers.get("Access-Control-Allow-Origin")
+            return response.status, response.headers.get("Access-Control-Allow-Origin"), ""
     except urllib.error.HTTPError as error:
         with error:
-            status, origin = error.code, error.headers.get("Access-Control-Allow-Origin")
+            received = error.read(4096).lower()
+            detail = ""
+            if error.headers.get("X-Mitmproxy-Blocked-Reason") or b"proxy" in received:
+                detail = ", proxy rejection"
+            elif error.headers.get("Cache-Control") == "private, no-store" and not received:
+                detail = ", empty application response"
+            elif b"permission denied" in received or b"permission to invoke" in received:
+                detail = ", invocation permission denied"
+            elif b"<html" in received or b"<!doctype html" in received:
+                detail = ", HTML error page"
+            return error.code, error.headers.get("Access-Control-Allow-Origin"), detail
+
+
+def check_function(body: bytes, expected: int) -> None:
+    status, origin, detail = function_response(body)
     if status != expected or origin != ORIGIN:
-        raise SetupError(f"OKR function expected HTTP {expected} with CORS, got HTTP {status}")
+        received = f"HTTP {status}{detail} ({'expected' if origin == ORIGIN else 'missing or incorrect'} CORS)"
+        if expected == 401:
+            direct, _, direct_detail = function_response(body, origin=False)
+            received += f". Without Origin the response was HTTP {direct}{direct_detail}"
+        raise SetupError(f"OKR function expected HTTP {expected} with CORS, got {received}.")
     print(f"::notice::OKR function returned HTTP {expected} with CORS.")
 
 
