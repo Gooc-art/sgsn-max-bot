@@ -285,23 +285,69 @@ def prescription_total(client: ditable.Ditable) -> int:
     return total
 
 
+OBJECT_STATUS = "Статус строительства"
+OBJECT_STATUS_SQL = "SELECT `Статус строительства`, COUNT(*) AS count FROM `Объекты` GROUP BY `Статус строительства` LIMIT 501"
+ZOS_MENTION = re.compile(r"\bзос\b")
+ISSUE = r"(?:выда(?:н|но|на|ны)|получ(?:ен|ена|ено|ены)|оформлен[оаы]?)"
+SEP = r"[\s:;,.—–()\-]*"
+ISSUED_ZOS = re.compile(rf"\b(?:зос{SEP}{ISSUE}|{ISSUE}{SEP}зос)\b")
+UNVERIFIED_ZOS = re.compile(
+    r"\b(?:не[\s\-]+(?:выда\w*|получ\w*|оформ\w*)|без\s+зос|отказ\w*|"
+    r"ожида\w*|план\w*|заявлен\w*|направлен\w*|подан\w*|"
+    r"выдач\w*\s+(?:будет|запланирована))\b"
+)
+
+
+def count_objects_without_recorded_zos(client: ditable.Ditable) -> int:
+    result = client.base_request(
+        "POST", "/sql/", {"sql": OBJECT_STATUS_SQL, "convert_keys": True},
+    )["results"]
+    if not isinstance(result, list) or len(result) > 500:
+        raise ValueError("Invalid grouped object count")
+    total = 0
+    for row in result:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid object status group")
+        status, count = row.get(OBJECT_STATUS), row.get("count")
+        if type(count) is not int or count < 1:
+            raise ValueError("Invalid object group size")
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError("Object status classification is incomplete")
+        normalized = " ".join(status.casefold().replace("ё", "е").split())
+        if ZOS_MENTION.search(normalized):
+            if UNVERIFIED_ZOS.search(normalized) or not ISSUED_ZOS.search(normalized):
+                raise ValueError("Unverified ZOS status")
+        else:
+            total += count
+    if not 0 <= total < 2**53:
+        raise ValueError("Invalid object total")
+    return total
+
+
 def sync_oversight(snapshot: dict) -> dict:
     try:
         token = NADZOR_REGISTRY_TOKEN.read_text(encoding="utf-8").strip()
         if not token:
             return snapshot
-        count = prescription_total(ditable.Ditable(token))
+        client = ditable.Ditable(token)
+        count = prescription_total(client)
     except Exception as error:
         # Keep the existing OKR sections online if the separate registry is unavailable.
         print(f"OKR oversight sync error: {type(error).__name__}", file=sys.stderr)
         return snapshot
-    return {**snapshot, "oversight": {"prescriptions": count}}
+    oversight = {"prescriptions": count}
+    try:
+        oversight["objects"] = count_objects_without_recorded_zos(client)
+    except Exception as error:
+        print(f"OKR object status sync error: {type(error).__name__}", file=sys.stderr)
+    return {**snapshot, "oversight": oversight}
 
 
 def synchronize(slot: datetime) -> dict:
     current = read_snapshot(SNAPSHOT)
     if current and current.get("slot") == slot.isoformat(timespec="seconds"):
-        if type((current.get("oversight") or {}).get("prescriptions")) is not int:
+        cached = current.get("oversight") or {}
+        if any(type(cached.get(key)) is not int for key in ("prescriptions", "objects")):
             enriched = sync_oversight(current)
             if enriched is not current:
                 write_snapshot(SNAPSHOT, enriched)
