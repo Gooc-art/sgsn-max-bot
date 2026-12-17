@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
@@ -124,6 +125,22 @@ def restart_bot() -> None:
     subprocess.run(["systemctl", "--user", "restart", SERVICE], check=True)
 
 
+def previous_content(path: Path, label: str) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SetupError(f"Could not read the previous {label} ({errno.errorcode.get(error.errno)}).") from None
+
+
+def install_settings(path: Path, content: bytes, label: str) -> None:
+    try:
+        write_private(path, content)
+    except OSError as error:
+        raise SetupError(f"Could not write the {label} ({errno.errorcode.get(error.errno)}).") from None
+
+
 def check_live_snapshot(storage: okr_storage.Storage, settings: dict[str, str]) -> None:
     live = service_environment()
     if any(live.get(name) != value for name, value in settings.items()):
@@ -154,6 +171,7 @@ def connect(username: str, access_key: str, secret_key: str) -> None:
     if origin != ORIGIN:
         raise SetupError("Object Storage signed read succeeded but the response is missing the expected CORS origin.")
     check_private(storage)
+    print("::notice::The credentials can read the private bucket snapshot with the expected CORS origin.")
 
     settings = {
         "SGSN_OKR_WEB_URL": APP_URL,
@@ -162,19 +180,34 @@ def connect(username: str, access_key: str, secret_key: str) -> None:
         "SGSN_OKR_S3_ACCESS_KEY": access_key,
         "SGSN_OKR_S3_SECRET_KEY": secret_key,
     }
-    previous = {path: path.read_bytes() if path.is_file() else None for path in (ENV_FILE, DROP_IN)}
+    env_content = "".join(f"{name}={value}\n" for name, value in settings.items()).encode()
+    files = (
+        (ENV_FILE, env_content, "bot environment file"),
+        (DROP_IN, b"[Service]\nEnvironmentFile=%h/.config/sgsn-max-bot/okr-storage.env\n", "systemd drop-in"),
+    )
+    previous = {path: previous_content(path, label) for path, _, label in files}
+    installed = []
     try:
-        write_private(ENV_FILE, "".join(f"{name}={value}\n" for name, value in settings.items()).encode())
-        write_private(DROP_IN, b"[Service]\nEnvironmentFile=%h/.config/sgsn-max-bot/okr-storage.env\n")
+        for path, content, label in files:
+            install_settings(path, content, label)
+            installed.append(path)
         restart_bot()
         check_live_snapshot(storage, settings)
     except Exception:
-        for path, content in previous.items():
-            if content is None:
-                path.unlink(missing_ok=True)
-            else:
-                write_private(path, content)
-        restart_bot()
+        for path in reversed(installed):
+            try:
+                content = previous[path]
+                if content is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    write_private(path, content)
+            except OSError:
+                print("::error::Failed to restore one of the previous bot settings.")
+        if len(installed) == len(files):
+            try:
+                restart_bot()
+            except subprocess.CalledProcessError:
+                print("::error::Failed to restart the bot after restoring its previous settings.")
         raise
 
 
