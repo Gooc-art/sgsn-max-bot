@@ -5,7 +5,7 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("endpoint", help="Exact Cloud Functions invocation URL")
-parser.add_argument("--source", type=Path, default=Path(__file__).parent / "okr_app")
+parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1] / "okr_app")
 parser.add_argument("--output", type=Path, default=Path("okr.html"))
 args = parser.parse_args()
 if not re.fullmatch(r"https://functions\.yandexcloud\.net/[a-z0-9]{20}", args.endpoint):
