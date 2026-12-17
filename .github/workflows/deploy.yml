@@ -3,9 +3,17 @@ name: deploy
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      okr_action:
+        description: Check readiness or connect OKR Object Storage
+        type: choice
+        options: [check, connect]
+        default: check
 
 jobs:
   deploy:
+    if: github.event_name == 'push'
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
@@ -25,3 +33,31 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           systemctl --user restart sgsn-max-bot.service
           systemctl --user is-active sgsn-max-bot.service
+  okr_storage:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: self-hosted
+    permissions:
+      contents: read
+    concurrency: sgsn-okr-connection
+    steps:
+      - run: test "$RUNNER_NAME" = "BOTSGSN-sgsn-max-bot"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check OKR production readiness
+        if: inputs.okr_action == 'check'
+        run: |
+          set -eu
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          /usr/bin/python3 -B scripts/connect_okr_storage.py check
+      - name: Connect the private OKR bucket
+        if: inputs.okr_action == 'connect'
+        env:
+          SGSN_OKR_DEPLOY_ACCESS_KEY: ${{ secrets.SGSN_OKR_S3_ACCESS_KEY }}
+          SGSN_OKR_DEPLOY_SECRET_KEY: ${{ secrets.SGSN_OKR_S3_SECRET_KEY }}
+        run: |
+          set -eu
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          /usr/bin/python3 -B scripts/connect_okr_storage.py connect
