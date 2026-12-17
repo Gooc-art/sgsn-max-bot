@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   probe:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == 'e637e44b4a05e1492da692dc53a3b9bded0fe46c'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == '79ca0d91b5ba8ee0b193134e431d1e2fbc130c45'
     runs-on: self-hosted
     timeout-minutes: 3
     steps:
@@ -25,49 +25,96 @@ jobs:
           /usr/bin/python3 -B - <<'PY'
           import json
           from pathlib import Path
-          from urllib.error import HTTPError
-          
           import ditable
           
-          ALLOWED = {
-              'Объекты': ('ЗОС', 'Дата ЗОС', 'Дата выдачи ЗОС', 'Номер ЗОС', 'Заключение о соответствии',
-                  'ЗОС выдано', 'Реквизиты ЗОС', 'Дата и номер ЗОС', 'Номер и дата ЗОС',
-                  'ЛОС', 'Лицо, осуществляющее строительство', 'Лицо осуществляющее строительство',
-                  'Генподрядчик', 'Подрядчик', 'Организация (ЛОС)', 'Без ЗОС', 'Выдано ЗОС',
-                  'ЗОС/Отказ', 'Вид работы', 'Тип организации', 'Роль организации', 'Субъект строительства'),
-              'Организация': ('ЛОС', 'Лицо, осуществляющее строительство', 'Лицо осуществляющее строительство',
-                  'Генподрядчик', 'Подрядчик', 'Организация (ЛОС)', 'Вид работы', 'Тип организации', 'Роль организации'),
-          }
+          DIR = Path.home() / '.config' / 'sgsn-max-bot'
+          STATUS_NAMES = ('ЗОС выдан', 'ЗОС выдано', 'Выдано ЗОС', 'Выдан ЗОС',
+                          'ЗОС получено', 'Получено ЗОС', 'ЗОС', 'ЗОС оформлено', 'ЗОС получен',
+                          'Выдано заключение о соответствии', 'Заключение о соответствии выдано',
+                          'Строительство завершено', 'Завершено', 'Введён в эксплуатацию',
+                          'Введен в эксплуатацию', 'Введён', 'Введен', 'Прекращено')
+          KEYS = ('Номер объекта', 'Код объекта', 'ID объекта', 'Идентификатор объекта',
+                  'Номер дела', 'Номер надзорного дела', 'НД', 'Номер разрешения на строительство',
+                  'Разрешение на строительство', 'РНС', 'Кадастровый номер', 'Учетный номер объекта',
+                  'Учётный номер объекта', 'Объект', 'ОКС', 'Объекты', 'Предписания',
+                  'Идентификатор ЕРКНМ', 'Номер предписания', 'Статус строительства')
           
-          def summarize(tables):
-              cols = {t['name']: {c['name']: c.get('type') for c in t['columns']} for t in tables}
-              approved_types = ('link', 'link-formula', 'single-select', 'multiple-select', 'checkbox',
-                                'date', 'ctime', 'mtime', 'text', 'long-text', 'file', 'formula')
-              return {'known_tables': {name: {
-                  'known_columns': {col: col in cols.get(name, {}) for col in names},
-                  'known_column_type_flags': {
-                      col: {key: cols[name][col] == key for key in approved_types}
-                      for col in names if col in cols.get(name, {})
-                  },
-              } for name, names in ALLOWED.items()}}
+          def query(client, statement, params=None):
+              body = {'sql': statement, 'convert_keys': True}
+              if params is not None:
+                  body['parameters'] = params
+              return client.base_request('POST', '/sql/', body)['results']
+          
+          def count(client, statement, params=None):
+              try:
+                  rows = query(client, statement, params)
+                  value = rows[0]['count'] if len(rows) == 1 and set(rows[0]) == {'count'} else None
+                  return value if type(value) is int and value >= 0 else None
+              except Exception:
+                  return None
+          
+          def catalog(client):
+              return client.base_request('GET','/metadata/')['metadata']['tables']
+          
+          def key_flags(tables):
+              cols = {c['name'] for t in tables for c in t['columns']}
+              return {name: name in cols for name in KEYS}
+          
+          def registry(client):
+              tables = catalog(client)
+              obj = [t for t in tables if t['name'] == 'Объекты']
+              orders = [t for t in tables if t['name'] == 'Предписания']
+              orgs = [t for t in tables if t['name'] == 'Организация']
+              cols = {c['name']: c for t in obj for c in t['columns']}
+              status = cols.get('Статус строительства', {})
+              status_data = status.get('data')
+              option_names = {o['name'].strip().casefold() for o in (status_data.get('options') or [] if isinstance(status_data, dict) else [])
+                              if isinstance(o, dict) and isinstance(o.get('name'), str)}
+              has_like_zos = count(client, "SELECT COUNT(*) AS count FROM `Объекты` WHERE `Статус строительства` LIKE ?", ['%ЗОС%'])
+              tests = [count(client, "SELECT COUNT(*) AS count FROM `Объекты` WHERE `Статус строительства` = ?", [name])
+                       for name in STATUS_NAMES]
+              total = count(client, "SELECT COUNT(*) AS count FROM `Предписания`")
+              distinct_id = count(client, "SELECT COUNT(DISTINCT `_id`) AS count FROM `Предписания`")
+              numbered = count(client, "SELECT COUNT(*) AS count FROM `Предписания` WHERE `Номер предписания` IS NOT NULL AND trim(`Номер предписания`) <> ''")
+              ordered = False
+              try:
+                  rows = query(client, "SELECT `_id` FROM `Предписания` ORDER BY `_id` LIMIT 1")
+                  ordered = len(rows) <= 1 and all(set(row) == {'_id'} for row in rows)
+              except Exception:
+                  pass
+              return {
+                  'keys_objects': key_flags(obj), 'keys_orders': key_flags(orders),
+                  'keys_organizations': key_flags(orgs),
+                  'status_is_select': status.get('type') in ('single-select', 'multiple-select'),
+                  'status_known_options': {name: name.casefold() in option_names for name in STATUS_NAMES},
+                  'status_sql_can_check_exact': all(n is not None for n in tests),
+                  'status_exact_present': {name: n is not None and n > 0 for name,n in zip(STATUS_NAMES,tests)},
+                  'status_contains_zos_query_valid': has_like_zos is not None,
+                  'status_contains_zos': has_like_zos is not None and has_like_zos > 0,
+                  'prescriptions_count_valid': total is not None,
+                  'prescriptions_distinct_id_valid': distinct_id is not None,
+                  'prescriptions_count_matches_distinct_id': total is not None and total == distinct_id,
+                  'prescriptions_count_nonempty_number_valid': numbered is not None,
+                  'prescriptions_count_matches_nonempty_number': total is not None and total == numbered,
+                  'prescriptions_stable_order_by_id_valid': ordered,
+              }
           
           def main():
-              directory = Path.home() / '.config' / 'sgsn-max-bot'
-              for source, filename in (('registry', 'ditable-objects.token'),):
-                  result = {'source': source, 'available': False}
+              for label, fname in (('registry','ditable-objects.token'), ('okr','ditable-source.token')):
+                  result = {'source': label, 'available': False}
                   try:
-                      token = (directory / filename).read_text(encoding='utf-8').strip()
+                      token = (DIR / fname).read_text(encoding='utf-8').strip()
                       if token:
                           client = ditable.Ditable(token)
                           del token
-                          tables = client.base_request('GET', '/metadata/')['metadata']['tables']
-                          result.update(summarize(tables), available=True)
-                  except HTTPError:
-                      pass
+                          report = registry(client) if label == 'registry' else {
+                              'orders_key_candidates': key_flags([table for table in catalog(client)
+                                  if table['name'].startswith(('1_3_', '1_3 '))])
+                          }
+                          result.update(report, available=True)
                   except Exception:
                       pass
                   print(json.dumps(result, ensure_ascii=False))
-          
           if __name__ == '__main__':
               main()
           PY
