@@ -1,14 +1,16 @@
+import base64
 import hmac
 import json
 import tempfile
 import time
 import unittest
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
 import okr_data
+import okr_storage
 import okr_web
 
 
@@ -72,6 +74,34 @@ class OkrDashboardTest(unittest.TestCase):
             builder("Ямал", 52, True), builder("Ямал", 100, True),
         ])
         self.assertEqual((ratings["rated"], ratings["perfect"], ratings["conflicts"]), (1, 1, 1))
+
+    def test_storage_link_is_short_lived_and_fits_the_max_start_payload(self):
+        storage = okr_storage.Storage("a" * 63, "test-access-key", "test-secret-key")
+        stamp = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+        payload = okr_storage.launch_payload(storage, stamp)
+        self.assertRegex(payload, r"^[A-Za-z0-9_-]{1,512}$")
+        decoded = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)).decode()
+        bucket, query = decoded.split("?")
+        self.assertEqual(bucket, storage.bucket)
+        fields = urllib.parse.parse_qs(query)
+        self.assertEqual(fields["X-Amz-Date"], ["20261217T080000Z"])
+        self.assertEqual(fields["X-Amz-Expires"], ["180"])
+        self.assertRegex(fields["X-Amz-Signature"][0], r"^[a-f0-9]{64}$")
+        self.assertNotIn(storage.secret_key, decoded)
+
+    def test_publish_refuses_the_public_frontend_bucket(self):
+        storage = okr_storage.Storage("okr-public", "test-access-key", "test-secret-key")
+        with (
+            mock.patch.object(okr_storage, "configured_storage", return_value=storage),
+            mock.patch.object(okr_storage, "put_snapshot") as upload,
+        ):
+            for url in (
+                "https://okr-public.storage.yandexcloud.net/okr.html",
+                "https://storage.yandexcloud.net/okr-public/okr.html",
+            ):
+                with mock.patch.object(okr_data, "web_url", return_value=url), self.assertRaises(ValueError):
+                    okr_data.publish({})
+            upload.assert_not_called()
 
 
 if __name__ == "__main__":

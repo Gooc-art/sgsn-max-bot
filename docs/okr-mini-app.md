@@ -8,7 +8,8 @@ BOTSGSN читает три таблицы базы «ОКР_2026» в 08:00 и 
 и время его получения.
 
 На сервере Yandex Cloud достаточно Python 3.11 или новее. Положите рядом
-`okr_web.py`, `okr_data.py`, `ditable.py`, `employee_registry.py` и папку
+`okr_web.py`, `okr_data.py`, `okr_storage.py`, `ditable.py`,
+`employee_registry.py` и папку
 `okr_app`. Запустите `python3 okr_web.py` отдельной службой от непривилегированного
 пользователя. Настройте HTTPS на обратном прокси и направьте запросы к
 `127.0.0.1:8086`. Корневой URL открывает приложение. `/healthz` проверяет

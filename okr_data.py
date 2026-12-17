@@ -16,6 +16,7 @@ from statistics import mean
 from zoneinfo import ZoneInfo
 
 import ditable
+import okr_storage
 
 
 YEAR = 2026
@@ -231,15 +232,23 @@ def web_url() -> str:
     return ""
 
 
-def mini_app_link() -> str:
+def mini_app_link(payload: str = "okr") -> str:
     username = os.environ.get("SGSN_OKR_MAX_BOT_USERNAME", "").strip().removeprefix("@")
-    if web_url() and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", username):
-        return f"https://max.ru/{username}?startapp=okr"
+    if web_url() and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", username) and re.fullmatch(r"[A-Za-z0-9_-]{1,512}", payload):
+        return f"https://max.ru/{username}?startapp={payload}"
     return ""
 
 
 def publish(snapshot: dict) -> None:
     url = web_url()
+    storage = okr_storage.configured_storage()
+    if storage:
+        frontend = urllib.parse.urlsplit(url)
+        if (frontend.hostname == f"{storage.bucket}.{okr_storage.HOST}"
+                or (frontend.hostname == okr_storage.HOST and frontend.path.split("/")[1:2] == [storage.bucket])):
+            raise ValueError("The OKR data bucket must be separate from the public frontend")
+        okr_storage.put_snapshot(storage, snapshot, MAX_SNAPSHOT_BYTES, urllib.request.build_opener(NoRedirect()))
+        return
     ingest_token = os.environ.get("SGSN_OKR_INGEST_TOKEN", "").strip()
     if not url or not ingest_token:
         return

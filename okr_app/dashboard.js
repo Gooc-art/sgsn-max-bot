@@ -128,6 +128,17 @@ dialog.addEventListener("keydown", event => {
   }
 });
 
+function snapshotUrl(payload) {
+  if (!/^[A-Za-z0-9_-]{1,512}$/.test(payload) || payload.length % 4 === 1) return null;
+  const decoded = atob(payload.replaceAll("-", "+").replaceAll("_", "/"));
+  const [bucket, query, extra] = decoded.split("?");
+  if (extra !== undefined || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) || !query) return null;
+  const url = new URL(`https://storage.yandexcloud.net/${bucket}/okr-snapshot.json?${query}`);
+  if (url.searchParams.get("X-Amz-Algorithm") !== "AWS4-HMAC-SHA256"
+      || !/^[a-f0-9]{64}$/.test(url.searchParams.get("X-Amz-Signature") ?? "")) return null;
+  return url;
+}
+
 async function load() {
   const launch = window.WebApp?.initData;
   if (!launch) {
@@ -136,12 +147,24 @@ async function load() {
     return;
   }
   try {
-    const response = await fetch("./api/dashboard", { method: "POST", body: launch, cache: "no-store" });
+    const token = new URLSearchParams(launch).get("start_param") ?? "";
+    const storageMode = document.querySelector('meta[name="okr-object-storage"]') !== null;
+    const signedUrl = storageMode ? snapshotUrl(token) : null;
+    if (storageMode && !signedUrl) {
+      set("updated", "ОКР службы");
+      set("dashboard-status", "Нажмите «ОКР службы» в меню бота, чтобы получить свежую ссылку.");
+      return;
+    }
+    const response = signedUrl
+      ? await fetch(signedUrl, { credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" })
+      : await fetch("./api/dashboard", { method: "POST", body: launch, cache: "no-store" });
     if (response.ok) {
       render(await response.json());
       return;
     }
-    if (response.status === 401) {
+    if (storageMode && response.status === 403) {
+      set("dashboard-status", "Обновите ссылку через «ОКР службы» в меню бота.");
+    } else if (response.status === 401) {
       set("dashboard-status", "Откройте мини-приложение заново, чтобы войти.");
     } else if (response.status === 403) {
       set("dashboard-status", "Доступ к сводке ОКР для вашего MAX ID пока не предоставлен.");
@@ -153,4 +176,4 @@ async function load() {
   }
   set("updated", "ОКР службы");
 }
-load();
+document.addEventListener("DOMContentLoaded", load, { once: true });

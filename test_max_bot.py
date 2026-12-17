@@ -240,6 +240,32 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
 
+    def test_okr_storage_link_requires_the_viewer_role_and_a_private_chat(self):
+        settings = {
+            "SGSN_OKR_WEB_URL": "https://okr-public.storage.yandexcloud.net/okr.html",
+            "SGSN_OKR_MAX_BOT_USERNAME": "test_bot",
+            "SGSN_OKR_ALLOWED_USER_IDS": "42",
+            "SGSN_OKR_S3_BUCKET": "okr-private",
+            "SGSN_OKR_S3_ACCESS_KEY": "example-access-key",
+            "SGSN_OKR_S3_SECRET_KEY": "example-secret-key",
+        }
+        with (
+            mock.patch.dict(b.os.environ, settings),
+            mock.patch.object(b.okr_data, "read_snapshot", return_value={"year": 2026}),
+            mock.patch.object(b, "is_allowed", return_value=True),
+            mock.patch.object(b, "safe_ack_callback"),
+            mock.patch.object(b, "show_menu") as show,
+        ):
+            self.assertIn([("📈 ОКР службы", "okr_open")], b.main_buttons({"user_id": 42}))
+            for target, callback_id in [({"user_id": 99}, "other"), ({"user_id": 42, "chat_id": 100}, "group")]:
+                b.handle(target, "", "okr_open", callback_id)
+            for call in show.call_args_list:
+                self.assertNotIn("startapp=", str(call))
+            b.handle({"user_id": 42}, "", "okr_open", "allowed")
+            buttons = show.call_args.args[2]
+            self.assertEqual(buttons[0][0][0], "📈 Открыть сводку")
+            self.assertRegex(buttons[0][0][1], r"^https://max\.ru/test_bot\?startapp=[A-Za-z0-9_-]+$")
+
     def test_inspector_cabinet_requires_identity_and_delivers_only_to_its_private_chat(self):
         target = {"user_id": 42}
         tasks = queue.Queue()

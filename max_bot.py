@@ -32,6 +32,7 @@ import gigachat
 import google_sheets
 import inspector_registry
 import okr_data
+import okr_storage
 import pdf_pages
 import polls
 import vacation_schedule
@@ -941,6 +942,13 @@ def handle_poll_menu(target: dict, sess: Session, action: str, text: str) -> Non
         show_menu(target, preview, [[("📣 Опубликовать и оповестить", f"poll_publish:{draft.id}")]] + POLL_MENU_BUTTONS)
 
 
+def can_view_okr(target: dict) -> bool:
+    if target.get("chat_id") and not target.get("_private_chat"):
+        return False
+    viewers = okr_data.allowed_viewers(os.environ.get("SGSN_OKR_ALLOWED_USER_IDS", ""))
+    return normalize_user_id(target.get("user_id")) in (viewers or ACCESS_ADMIN_USER_IDS)
+
+
 def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
     buttons = [
         [("💬 Онлайн консультант", "consultant")],
@@ -951,10 +959,8 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
     ]
     if not target.get("chat_id") or target.get("_private_chat"):
         buttons.append([("🏗️ Кабинет инспектора", "inspector")])
-        okr_viewers = okr_data.allowed_viewers(os.environ.get("SGSN_OKR_ALLOWED_USER_IDS", ""))
-        user_id = normalize_user_id(target.get("user_id"))
-        if user_id in (okr_viewers or ACCESS_ADMIN_USER_IDS) and (okr_link := okr_data.mini_app_link()):
-            buttons.append([("📈 ОКР службы", okr_link)])
+        if can_view_okr(target) and (okr_link := okr_data.mini_app_link()):
+            buttons.append([("📈 ОКР службы", "okr_open" if okr_storage.configured_storage() else okr_link)])
     if can_access_administrative(target):
         buttons.insert(0, [ADMINISTRATIVE_BUTTON])
     return buttons
@@ -1802,6 +1808,19 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if not callback_id:
             sess.menu_message_id = None
         show_menu(target, "Главное меню", main_buttons(target))
+    elif action == "okr_open" and callback_id and can_view_okr(target):
+        storage = okr_storage.configured_storage()
+        if storage and okr_data.mini_app_link() and okr_data.read_snapshot(okr_data.SNAPSHOT):
+            try:
+                link = okr_data.mini_app_link(okr_storage.launch_payload(storage))
+            except ValueError:
+                link = ""
+            if link:
+                show_menu(target, "ОКР службы. Временная ссылка действует 3 минуты.", [
+                    [("📈 Открыть сводку", link)], [("🔄 Обновить ссылку", "okr_open")], [("🏠 Главное меню", "main")],
+                ])
+                return
+        show_menu(target, "Данные ОКР пока не готовы. Попробуйте позже.", main_buttons(target))
     elif inspector_action:
         handle_inspector(target, sess, action)
     elif action == "administrative":
