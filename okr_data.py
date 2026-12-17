@@ -232,9 +232,14 @@ def web_url() -> str:
     return ""
 
 
-def mini_app_link(payload: str = "okr") -> str:
+def mini_app_username() -> str:
     username = os.environ.get("SGSN_OKR_MAX_BOT_USERNAME", "").strip().removeprefix("@")
-    if web_url() and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", username) and re.fullmatch(r"[A-Za-z0-9_-]{1,512}", payload):
+    return username if web_url() and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", username) else ""
+
+
+def mini_app_link(payload: str = "okr") -> str:
+    username = mini_app_username()
+    if username and re.fullmatch(r"[A-Za-z0-9_-]{1,512}", payload):
         return f"https://max.ru/{username}?startapp={payload}"
     return ""
 

@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -71,6 +71,15 @@ POLLS_BUTTON = ("📊 Опросы", "polls")
 POLL_MENU_BUTTONS = [[("📊 К опросам", "polls"), ("🏠 Главное меню", "main")]]
 INSPECTOR_CHECKS_BUTTON = ("📋 Мои проверки", "inspector_checks")
 WEEK_DOWNLOAD_BUTTON = ("📥 Получить готовую", "week_download")
+
+
+@dataclass(frozen=True)
+class MiniAppLaunch:
+    username: str
+    payload: str
+
+
+KeyboardRows = Sequence[Sequence[tuple[str, str | MiniAppLaunch]]]
 
 
 @dataclass
@@ -209,16 +218,18 @@ def target_params(target: dict) -> dict:
     return {"user_id": target["user_id"]}
 
 
-def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
+def keyboard_button(text: str, value: str | MiniAppLaunch) -> dict:
+    if isinstance(value, MiniAppLaunch):
+        return {"type": "open_app", "text": text, "web_app": value.username, "payload": value.payload}
+    if value.startswith("https://"):
+        return {"type": "link", "text": text, "url": value}
+    return {"type": "callback", "text": text, "payload": value}
+
+
+def keyboard(rows: KeyboardRows) -> dict:
     return {
         "type": "inline_keyboard",
-        "payload": {
-            "buttons": [[
-                {"type": "link", "text": text, "url": value} if value.startswith("https://")
-                else {"type": "callback", "text": text, "payload": value}
-                for text, value in row
-            ] for row in rows]
-        },
+        "payload": {"buttons": [[keyboard_button(text, value) for text, value in row] for row in rows]},
     }
 
 
@@ -247,7 +258,7 @@ def message_id(response: dict) -> str | None:
     )
 
 
-def send_text(target: dict, text: str, buttons: list[list[tuple[str, str]]] | None = None) -> dict:
+def send_text(target: dict, text: str, buttons: KeyboardRows | None = None) -> dict:
     body = {"text": text[:4000]}
     if buttons:
         body["attachments"] = [keyboard(buttons)]
@@ -279,7 +290,7 @@ def menu_edit_is_permanent(exc: Exception) -> bool:
     return any(part in text for part in ("wrong.author", "not found", "not_found", "404"))
 
 
-def show_menu(target: dict, text: str, buttons: list[list[tuple[str, str]]]) -> None:
+def show_menu(target: dict, text: str, buttons: KeyboardRows) -> None:
     with menu_lock:
         sess = sessions.setdefault(session_key(target), Session())
         body = {"text": text[:4000], "attachments": [keyboard(buttons)]}
@@ -1810,14 +1821,15 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         show_menu(target, "Главное меню", main_buttons(target))
     elif action == "okr_open" and callback_id and can_view_okr(target):
         storage = okr_storage.configured_storage()
-        if storage and okr_data.mini_app_link() and okr_data.read_snapshot(okr_data.SNAPSHOT):
+        username = okr_data.mini_app_username()
+        if storage and username and okr_data.read_snapshot(okr_data.SNAPSHOT):
             try:
-                link = okr_data.mini_app_link(okr_storage.launch_payload(storage))
+                launch = MiniAppLaunch(username, okr_storage.launch_payload(storage))
             except ValueError:
-                link = ""
-            if link:
+                pass
+            else:
                 show_menu(target, "ОКР службы. Временная ссылка действует 3 минуты.", [
-                    [("📈 Открыть сводку", link)], [("🔄 Обновить ссылку", "okr_open")], [("🏠 Главное меню", "main")],
+                    [("📈 Открыть сводку", launch)], [("🔄 Обновить ссылку", "okr_open")], [("🏠 Главное меню", "main")],
                 ])
                 return
         show_menu(target, "Данные ОКР пока не готовы. Попробуйте позже.", main_buttons(target))

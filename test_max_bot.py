@@ -260,11 +260,15 @@ class MaxBotTest(unittest.TestCase):
             for target, callback_id in [({"user_id": 99}, "other"), ({"user_id": 42, "chat_id": 100}, "group")]:
                 b.handle(target, "", "okr_open", callback_id)
             for call in show.call_args_list:
-                self.assertNotIn("startapp=", str(call))
+                self.assertNotIn("open_app", str(b.keyboard(call.args[2])))
             b.handle({"user_id": 42}, "", "okr_open", "allowed")
-            buttons = show.call_args.args[2]
-            self.assertEqual(buttons[0][0][0], "📈 Открыть сводку")
-            self.assertRegex(buttons[0][0][1], r"^https://max\.ru/test_bot\?startapp=[A-Za-z0-9_-]+$")
+            buttons = b.keyboard(show.call_args.args[2])["payload"]["buttons"]
+            launch = buttons[0][0]
+            self.assertEqual(launch["type"], "open_app")
+            self.assertEqual(launch["text"], "📈 Открыть сводку")
+            self.assertEqual(launch["web_app"], "test_bot")
+            self.assertRegex(launch["payload"], r"^[A-Za-z0-9_-]{1,512}$")
+            self.assertEqual(buttons[1][0]["payload"], "okr_open")
 
     def test_inspector_cabinet_requires_identity_and_delivers_only_to_its_private_chat(self):
         target = {"user_id": 42}
