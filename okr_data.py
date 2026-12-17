@@ -269,14 +269,48 @@ def publish(snapshot: dict) -> None:
             raise RuntimeError(f"Unexpected OKR sync response {response.status}")
 
 
+NADZOR_REGISTRY_TOKEN = STATE_DIR / "ditable-objects.token"
+NADZOR_PRESCRIPTIONS_SQL = "SELECT COUNT(*) AS count FROM `Предписания`"
+
+
+def prescription_total(client: ditable.Ditable) -> int:
+    result = client.base_request(
+        "POST", "/sql/", {"sql": NADZOR_PRESCRIPTIONS_SQL, "convert_keys": True},
+    )["results"]
+    if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict):
+        raise ValueError("Invalid prescription total response")
+    total = result[0].get("count")
+    if type(total) is not int or not 0 <= total < 2**53:
+        raise ValueError("Invalid prescription total")
+    return total
+
+
+def sync_oversight(snapshot: dict) -> dict:
+    try:
+        token = NADZOR_REGISTRY_TOKEN.read_text(encoding="utf-8").strip()
+        if not token:
+            return snapshot
+        count = prescription_total(ditable.Ditable(token))
+    except Exception as error:
+        # Keep the existing OKR sections online if the separate registry is unavailable.
+        print(f"OKR oversight sync error: {type(error).__name__}", file=sys.stderr)
+        return snapshot
+    return {**snapshot, "oversight": {"prescriptions": count}}
+
+
 def synchronize(slot: datetime) -> dict:
     current = read_snapshot(SNAPSHOT)
     if current and current.get("slot") == slot.isoformat(timespec="seconds"):
+        if type((current.get("oversight") or {}).get("prescriptions")) is not int:
+            enriched = sync_oversight(current)
+            if enriched is not current:
+                write_snapshot(SNAPSHOT, enriched)
+                return enriched
         return current
     token = TOKEN_FILE.read_text(encoding="utf-8").strip()
     if not token:
         raise ValueError("DiTable OKR token is empty")
-    current = make_snapshot(ditable.Ditable(token), slot)
+    current = sync_oversight(make_snapshot(ditable.Ditable(token), slot))
     write_snapshot(SNAPSHOT, current)
     return current
 
