@@ -964,6 +964,11 @@ def okr_viewer_ids() -> set[str]:
     return viewers or set(ACCESS_ADMIN_USER_IDS)
 
 
+def okr_dashboard_viewer_ids() -> set[str]:
+    admitted = load_allowed_users() | {normalize_user_id(user_id) for user_id in ACCESS_ADMIN_USER_IDS}
+    return okr_viewer_ids() & admitted
+
+
 def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
     buttons = [
         [("💬 Онлайн консультант", "consultant")],
@@ -2018,7 +2023,7 @@ def main() -> int:
         threading.Thread(target=okr_data.sync_forever, daemon=True).start()
     if okr_storage.configured_storage():
         threading.Thread(
-            target=okr_data.publish_viewers_forever, args=(okr_viewer_ids,), daemon=True,
+            target=okr_data.publish_viewers_forever, args=(okr_dashboard_viewer_ids,), daemon=True,
         ).start()
     if ditable.enabled():
         threading.Thread(target=ditable.sync_forever, daemon=True).start()

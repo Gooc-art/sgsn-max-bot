@@ -270,6 +270,13 @@ class MaxBotTest(unittest.TestCase):
             self.assertRegex(launch["payload"], r"^[A-Za-z0-9_-]{1,512}$")
             self.assertEqual(buttons[1][0]["payload"], "okr_open")
 
+    def test_okr_dashboard_access_requires_bot_admission_and_okr_access(self):
+        with (
+            mock.patch.dict(b.os.environ, {"SGSN_OKR_ALLOWED_USER_IDS": "42,99"}),
+            mock.patch.object(b, "load_allowed_users", return_value={"100"}),
+        ):
+            self.assertEqual(b.okr_dashboard_viewer_ids(), {"42"})
+
     def test_inspector_cabinet_requires_identity_and_delivers_only_to_its_private_chat(self):
         target = {"user_id": 42}
         tasks = queue.Queue()

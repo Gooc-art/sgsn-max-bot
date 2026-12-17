@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       okr_action:
-        description: Check readiness or connect OKR Object Storage
+        description: Check or connect OKR Object Storage and the MAX mini-app
         type: choice
-        options: [check, connect]
+        options: [check, connect, menu_check, menu_key, menu_publish]
         default: check
 
 jobs:
@@ -61,3 +61,15 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           /usr/bin/python3 -B scripts/connect_okr_storage.py connect
+      - name: Configure or verify the MAX mini-app menu
+        if: inputs.okr_action == 'menu_check' || inputs.okr_action == 'menu_key' || inputs.okr_action == 'menu_publish'
+        env:
+          SGSN_OKR_MENU_ACTION: ${{ inputs.okr_action }}
+          SGSN_OKR_DEPLOY_MAX_TOKEN: ${{ secrets.MAX_TOKEN }}
+          SGSN_OKR_DEPLOY_IAM_TOKEN: ${{ inputs.okr_action != 'menu_check' && secrets.SGSN_OKR_DEPLOY_IAM_TOKEN || '' }}
+          SGSN_OKR_LOCKBOX_SECRET_ID: ${{ vars.SGSN_OKR_LOCKBOX_SECRET_ID }}
+        run: |
+          set -eu
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          /usr/bin/python3 -B scripts/deploy_okr_menu.py "$SGSN_OKR_MENU_ACTION"
