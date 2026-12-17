@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   probe:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == '3ee6c171e70f909d014946be141f0774cb56cf25'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == 'e75d35042e784bb3d97040d3b2dcac70616418c8'
     runs-on: self-hosted
     timeout-minutes: 3
     steps:
@@ -24,40 +24,34 @@ jobs:
           set +x
           /usr/bin/python3 -B - <<'PY'
           import json
-          import re
           from pathlib import Path
           from urllib.error import HTTPError
           
           import ditable
           
           ALLOWED = {
-              'Объекты': ('Название объекта', 'Статус строительства', 'Организация',
-                  'Ответсвеный инспектор', 'Ответственный инспектор', 'Программа проведения проверки',
-                  'Включен в реестр', 'Дата снятия с учета', 'Дата снятия с учёта',
-                  'Статус учета', 'Статус учёта', 'Контролируемые лица', 'Субъекты', 'Предписания'),
-              'Организация': ('Название', 'ИНН'),
-              'Контролируемые лица': ('ИНН',),
-              'Субъекты': ('ИНН',),
-              'Предписания': ('Дата выдачи предписания', 'Номер предписания'),
-              'Реестр предписаний': ('Дата выдачи предписания', 'Номер предписания'),
+              'Объекты': ('Дата постановки на учет', 'Дата постановки на учёт', 'Объект снят с учета',
+                  'Действующий', 'На учёте', 'Статус', 'Архив', 'Снятие с учёта', 'Вид лица', 'Роль',
+                  'Организация', 'Предписания'),
+              'Организация': ('Вид лица', 'Роль', 'ОГРН', 'ИНН организации'),
+              'Предписания': ('Дата', 'Дата предписания', 'Дата выдачи', 'Дата составления', 'Выдано',
+                  'Срок исполнения', 'Дата и номер предписания', 'Дата выдачи (направления) предписания',
+                  'Дата направления', 'Дата регистрации', 'Статус', 'Архив'),
           }
           
           def summarize(tables):
-              cols = {t['name']: {c['name'] for c in t['columns']} for t in tables}
-              return {
-                  'known_tables': {name: {
-                      'exists': name in cols,
-                      'known_columns': {col: col in cols.get(name, ()) for col in names},
-                  } for name, names in ALLOWED.items()},
-                  'known_okr': {prefix: any(name.startswith((prefix + '_', prefix + ' ')) for name in cols)
-                                for prefix in ('1_2', '1_3', '3_3')},
-                  'possible_prescription_table': any(re.search(r'\bпредписан\w*\b', name.casefold())
-                                                     for name in cols),
-              }
+              cols = {t['name']: {c['name']: c.get('type') for c in t['columns']} for t in tables}
+              return {'known_tables': {name: {
+                  'known_columns': {col: col in cols.get(name, {}) for col in names},
+                  'known_date_types': {col: cols.get(name, {}).get(col) == 'date' for col in names}
+                                      if name == 'Предписания' else {},
+                  'known_link_types': {col: cols.get(name, {}).get(col) == 'link'
+                                       for col in ('Организация', 'Предписания')} if name == 'Объекты' else {},
+              } for name, names in ALLOWED.items()}}
           
           def main():
               directory = Path.home() / '.config' / 'sgsn-max-bot'
-              for source, filename in (('registry', 'ditable-objects.token'), ('okr', 'ditable-source.token')):
+              for source, filename in (('registry', 'ditable-objects.token'),):
                   result = {'source': source, 'available': False}
                   try:
                       token = (directory / filename).read_text(encoding='utf-8').strip()
