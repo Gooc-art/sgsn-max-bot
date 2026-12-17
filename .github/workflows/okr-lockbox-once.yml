@@ -8,69 +8,126 @@ on:
 permissions: {}
 
 jobs:
-  diagnose-oidc:
-    if: github.repository == 'Gooc-art/sgsn-max-bot' && github.ref == 'refs/heads/ops/okr-lockbox-once-1217' && github.event.before == '200f42cd3922417034d5933dfc67e689c3063ed8' && github.run_attempt == 1
-    runs-on: ubuntu-latest
+  write-signing-key:
+    if: github.repository == 'Gooc-art/sgsn-max-bot' && github.ref == 'refs/heads/ops/okr-lockbox-once-1217' && github.event.before == '31d325d6ce40a354a87ee9f4e42e7c4f5e2a92ea' && github.run_attempt == 1
+    runs-on: self-hosted
     timeout-minutes: 3
     permissions:
+      contents: read
       id-token: write
     steps:
-      - name: Inspect redacted GitHub OIDC subject schema
+      - name: Require BOTSGSN
+        run: test "$RUNNER_NAME" = "BOTSGSN-sgsn-max-bot"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Write the derived signing key to Lockbox
+        env:
+          SGSN_OKR_DEPLOY_MAX_TOKEN: ${{ secrets.MAX_TOKEN }}
+          SGSN_OKR_LOCKBOX_SECRET_ID: ${{ vars.SGSN_OKR_LOCKBOX_SECRET_ID }}
         run: |
           set -eu
-          python3 -B - <<'PY'
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          export PYTHONPATH="$PWD/scripts:$PWD"
+          /usr/bin/python3 -B - <<'PY'
           import base64
           import json
           import os
-          import re
+          import urllib.error
           import urllib.parse
           import urllib.request
+          from deploy_okr_menu import SetupError, cloud_request, max_signing_key, put_lockbox_key
+          from connect_okr_storage import service_environment
 
-          REPO = "Gooc-art/sgsn-max-bot"
-          REF = "refs/heads/ops/okr-lockbox-once-1217"
-          AUD = f"https://github.com/{REPO}"
-          ALLOWED = {"repo", "ref", "repository", "repository_id", "repository_owner",
-                     "repository_owner_id", "context", "environment", "event_name", "workflow",
-                     "workflow_ref", "job_workflow_ref", "actor", "actor_id", "repository_visibility"}
+          AUDIENCE = "https://github.com/Gooc-art/sgsn-max-bot"
+          SUBJECT_REF = "refs/heads/ops/okr-lockbox-once-1217"
+          SERVICE_ACCOUNT = "ajet23m1p197nbg93866"
+          EXPECTED_OWNER_ID = "263190264"
+          EXPECTED_REPO_ID = "1330526055"
+          EXPECTED_SUB = f"repo:Gooc-art@{EXPECTED_OWNER_ID}/sgsn-max-bot@{EXPECTED_REPO_ID}:ref:{SUBJECT_REF}"
+          EXPECTED_ISS = "https://token.actions.githubusercontent.com"
 
-          def diagnose(claims):
-              sub = claims.get("sub", "")
-              if not isinstance(sub, str):
-                  raise ValueError("OIDC subject is not a string")
-              words = sub.split(":")
-              known_fields = [key if key in ALLOWED else "<redacted>" for key in words[::2]]
-              fields = dict(zip(words[::2], words[1::2]))
-              sub_repo = fields.get("repo", fields.get("repository", ""))
-              repo_ok = sub_repo.casefold() == REPO.casefold()
-              ref_ok = fields.get("ref") == REF
-              casefold_standard = (len(words) == 4 and words[0] == "repo" and words[2] == "ref"
-                                   and repo_ok and ref_ok)
-              print(f"::notice::subject_fields={','.join(known_fields)} subject_repo_match_ci={repo_ok} subject_exact_ref={ref_ok} claim_repo_match_ci={str(claims.get('repository','')).casefold() == REPO.casefold()} claim_ref_exact={claims.get('ref') == REF} canonical_exact={sub == f'repo:{REPO}:ref:{REF}'}")
-              if casefold_standard and re.fullmatch(r"repo:[A-Za-z0-9._/-]+:ref:[A-Za-z0-9._/-]+", sub):
-                  print(f"::notice::Observed public branch subject: {sub}")
+          def verify_claims(jwt):
+              parts = jwt.split(".")
+              if len(parts) != 3 or len(parts[1]) > 16384:
+                  raise SetupError("Invalid GitHub OIDC token structure.")
+              payload = parts[1] + "=" * (-len(parts[1]) % 4)
+              claims = json.loads(base64.urlsafe_b64decode(payload))
+              sub = claims.get("sub")
+              aud = claims.get("aud")
+              issuer_ok = claims.get("iss") == EXPECTED_ISS
+              subject_ok = sub == EXPECTED_SUB
+              audience_ok = aud == AUDIENCE or aud == [AUDIENCE]
+              repo_ok = claims.get("repository") == "Gooc-art/sgsn-max-bot"
+              ref_ok = claims.get("ref") == SUBJECT_REF
+              ids_ok = (claims.get("repository_id") == EXPECTED_REPO_ID
+                        and claims.get("repository_owner_id") == EXPECTED_OWNER_ID)
+              if not (issuer_ok and subject_ok and audience_ok and repo_ok and ref_ok and ids_ok):
+                  raise SetupError("GitHub OIDC claims did not match the authorized immutable identity.")
+              print("::notice::Exact immutable GitHub OIDC identity verified.")
 
-          def main():
-              parts = urllib.parse.urlsplit(os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_URL"))
-              if parts.scheme != "https" or not parts.hostname or not parts.hostname.endswith(".actions.githubusercontent.com"):
-                  raise ValueError("Unexpected GitHub OIDC endpoint")
-              params = dict(urllib.parse.parse_qsl(parts.query))
-              params["audience"] = AUD
-              request = urllib.request.Request(parts._replace(query=urllib.parse.urlencode(params)).geturl())
-              request.add_unredirected_header("Authorization", "Bearer " + os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
-              class NoRedirect(urllib.request.HTTPRedirectHandler):
-                  def redirect_request(self, *args, **kwargs):
-                      return None
-              with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as result:
-                  jwt = json.loads(result.read(65536))["value"]
-              chunks = jwt.split(".")
-              if len(chunks) != 3 or len(chunks[1]) > 16384:
-                  raise ValueError("Bad OIDC token structure")
-              b64 = chunks[1]
-              diagnose(json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4))))
+          def classify_oauth_error(response):
+              try:
+                  doc = json.loads(response.read(8192))
+                  enum = doc.get("error")
+                  description = str(doc.get("error_description", "")).casefold()
+              except (ValueError, AttributeError, OSError):
+                  return "unknown", "unclassified"
+              allowed = {"invalid_request", "invalid_grant", "invalid_client", "invalid_token",
+                         "access_denied", "unauthorized_client", "unsupported_grant_type",
+                         "invalid_target", "server_error", "temporarily_unavailable"}
+              checks = [("audience", ("audience",)), ("subject", ("subject", "federated credential")),
+                        ("issuer", ("issuer",)), ("signature/JWKS", ("signature", "jwks", "jwk", "key id")),
+                        ("token validity", ("expired", "not yet valid", "expiration")),
+                        ("federation", ("federation",)), ("account", ("service account",)),
+                        ("permission", ("permission", "forbidden", "not allowed"))]
+              return (enum if isinstance(enum, str) and enum in allowed else "unknown",
+                      next((label for label, keys in checks if any(k in description for k in keys)), "unclassified"))
+
+          def federated_token():
+              base = os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_URL")
+              bearer = os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+              endpoint = urllib.parse.urlsplit(base)
+              if endpoint.scheme != "https" or not endpoint.hostname or not endpoint.hostname.endswith(".actions.githubusercontent.com"):
+                  raise SetupError("Unexpected GitHub OIDC provider.")
+              oidc_parameters = dict(urllib.parse.parse_qsl(endpoint.query))
+              oidc_parameters["audience"] = AUDIENCE
+              oidc_url = endpoint._replace(query=urllib.parse.urlencode(oidc_parameters)).geturl()
+              oidc_jwt = json.loads(cloud_request("GitHub OIDC exchange", oidc_url, bearer))["value"]
+              verify_claims(oidc_jwt)
+              body = urllib.parse.urlencode({
+                  "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                  "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                  "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
+                  "audience": SERVICE_ACCOUNT,
+                  "subject_token": oidc_jwt,
+              }).encode()
+              request = urllib.request.Request(
+                  "https://auth.yandex.cloud/oauth/token", data=body,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"},
+              )
+              from connect_okr_storage import OPENER
+              try:
+                  with OPENER.open(request, timeout=15) as result:
+                      token = json.loads(result.read(131072))["access_token"]
+              except urllib.error.HTTPError as error:
+                  with error:
+                      oauth_error, classification = classify_oauth_error(error)
+                  raise SetupError(f"Yandex workload exchange returned HTTP {error.code}; OAuth={oauth_error}; category={classification}.") from None
+              if not isinstance(token, str) or not token.startswith("t1."):
+                  raise SetupError("Yandex workload exchange did not return an IAM token.")
+              return token
 
           try:
-              main()
+              if os.environ.get("GITHUB_REF") != SUBJECT_REF or os.environ.get("GITHUB_REPOSITORY") != "Gooc-art/sgsn-max-bot":
+                  raise SetupError("Unexpected repository or branch.")
+              key = max_signing_key(service_environment())
+              put_lockbox_key(key, federated_token())
+          except SetupError as error:
+              print(f"::error::{error}")
+              raise SystemExit(1) from None
           except Exception as error:
-              print(f"::error::Claim diagnosis failed ({type(error).__name__}).")
+              print(f"::error::One-off Lockbox write failed ({type(error).__name__}).")
               raise SystemExit(1) from None
           PY
