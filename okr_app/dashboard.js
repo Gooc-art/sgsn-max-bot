@@ -150,19 +150,28 @@ async function load() {
     const token = new URLSearchParams(launch).get("start_param") ?? "";
     const storageMode = document.querySelector('meta[name="okr-object-storage"]') !== null;
     const signedUrl = storageMode ? snapshotUrl(token) : null;
-    if (storageMode && !signedUrl) {
+    const functionUrl = document.querySelector('meta[name="okr-dashboard-function"]')?.content;
+    if (storageMode && !signedUrl && !functionUrl) {
       set("updated", "ОКР службы");
       set("dashboard-status", "Нажмите «ОКР службы» в меню бота, чтобы получить свежую ссылку.");
       return;
     }
     const response = signedUrl
       ? await fetch(signedUrl, { credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" })
-      : await fetch("./api/dashboard", { method: "POST", body: launch, cache: "no-store" });
+      : await fetch(storageMode ? functionUrl : "./api/dashboard", {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=UTF-8" },
+          body: launch,
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+        });
     if (response.ok) {
       render(await response.json());
       return;
     }
-    if (storageMode && response.status === 403) {
+    if (signedUrl && response.status === 403) {
       set("dashboard-status", "Обновите ссылку через «ОКР службы» в меню бота.");
     } else if (response.status === 401) {
       set("dashboard-status", "Откройте мини-приложение заново, чтобы войти.");
