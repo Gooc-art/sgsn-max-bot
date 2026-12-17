@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   probe:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == '8f0adeaf18612c905e2fda12dc8a04a3f4cb402b'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == '1b8ac5bf0488989cda91063071c5a44f835925fc'
     runs-on: self-hosted
     timeout-minutes: 3
     steps:
@@ -18,66 +18,25 @@ jobs:
         with:
           ref: b60832e6ea806ed82cfa35f8bcdae6b14cbe25d5
           persist-credentials: false
-      - name: Report only post-deploy and constrained status checks
+      - name: Report only grouped-status and count consistency checks
         shell: bash
         run: |
           set +x
           /usr/bin/python3 -B - <<'PY'
           import json
           import re
-          import subprocess
-          import time
+          from collections import Counter
           from pathlib import Path
-          from urllib.error import HTTPError
-          from urllib.request import Request, urlopen
-          
           import ditable
           
           DIR = Path.home() / '.config' / 'sgsn-max-bot'
-          TARGET = 'b60832e6ea806ed82cfa35f8bcdae6b14cbe25d5'
-          EXPECTED = {
-              'quality': {'awarded', 'target', 'records'},
-              'orders': {'issued', 'refusals', 'quarters', 'average_days', 'records'},
-              'builders': {'rated', 'perfect', 'conflicts', 'records'},
-          }
-          
-          def snapshot_flags():
-              repo = Path.home() / 'sgsn-max-bot'
-              for _ in range(10):
-                  deployed = False
-                  intact = False
-                  extra = False
-                  count = None
-                  try:
-                      head = subprocess.run(('/usr/bin/git', '-C', str(repo), 'rev-parse', 'HEAD'),
-                                            capture_output=True, timeout=2, check=True, text=True)
-                      deployed = head.stdout.strip() == TARGET
-                      snap = json.loads((DIR/'okr-snapshot.json').read_bytes()) if deployed else {}
-                      intact = (set(snap) == {'year', 'updated_at', 'slot', 'quality', 'orders', 'builders', 'oversight'}
-                                and all(isinstance(snap.get(k), dict) and set(snap[k]) == keys
-                                        and isinstance(snap[k]['records'], list) for k,keys in EXPECTED.items()))
-                      overs = snap.get('oversight')
-                      if isinstance(overs, dict):
-                          extra = set(overs) == {'prescriptions'}
-                          count = overs.get('prescriptions')
-                  except Exception:
-                      pass
-                  if deployed and intact and extra and type(count) is int and count >= 0:
-                      return {'expected_commit_deployed': True, 'existing_sections_intact': True,
-                              'oversight_contains_only_prescriptions': True, 'prescription_count_valid': True}, count
-                  time.sleep(4)
-              return {'expected_commit_deployed': deployed, 'existing_sections_intact': intact,
-                      'oversight_contains_only_prescriptions': extra, 'prescription_count_valid': False}, None
-          
-          def private_bucket():
-              url = 'https://storage.yandexcloud.net/sgsnsudservice-data/okr-snapshot.json'
-              try:
-                  with urlopen(Request(url, method='HEAD'), timeout=12) as res:
-                      return False
-              except HTTPError as exc:
-                  return exc.code == 403
-              except Exception:
-                  return False
+          STATUS = 'Статус строительства'
+          WHERE_STATUS = "WHERE `Статус строительства` LIKE ?"
+          YES = re.compile(r'\b(выда(?:н|но|на|ны)|получ(?:ен|ена|ено|ены)|оформлен[оаы]?)\b')
+          NO = re.compile(r'\b(?:не\s+(?:выдан|выдано|получен|получено|оформлен|оформлено)|без\s+зос|отказ\w*|ожида\w*|план\w*|заявлен\w*|направлен\w*|подан\w*|выдач\w*\s+(?:будет|запланирована))\b')
+          ISSUE = r'(?:выда(?:н|но|на|ны)|получ(?:ен|ена|ено|ены)|оформлен[оаы]?)'
+          NEAR = re.compile(r'(?<!\w)(?:зос[\s:;,.—–()\-]*'+ISSUE+r'|'+ISSUE+r'[\s:;,.—–()\-]*зос)(?!\w)')
+          TOKEN = re.compile(r'(?<!\w)зос(?!\w)')
           
           def query(client, statement, params=None):
               body = {'sql': statement, 'convert_keys': True}
@@ -85,43 +44,68 @@ jobs:
                   body['parameters'] = params
               return client.base_request('POST', '/sql/', body)['results']
           
-          def source_checks():
-              token = (DIR/'ditable-objects.token').read_text(encoding='utf-8').strip()
-              if not token:
-                  return {'source_available': False}, None
-              client = ditable.Ditable(token)
-              del token
-              rows = query(client, 'SELECT COUNT(*) AS count FROM `Предписания`')
-              value = rows[0]['count'] if len(rows) == 1 and set(rows[0]) == {'count'} else None
-              count = value if type(value) is int and value >= 0 else None
+          def count(client, statement, params=None):
               try:
-                  rows = query(client, "SELECT DISTINCT `Статус строительства` FROM `Объекты` WHERE `Статус строительства` LIKE ? LIMIT 501", ['%ЗОС%'])
-                  if len(rows) > 500 or any(set(row) != {'Статус строительства'} or not isinstance(row['Статус строительства'], str) for row in rows):
-                      return {'source_available': True, 'status_probe_valid': False}, count
-                  affirmative, not_issued, incomplete, unclassified = False, False, False, False
-                  for row in rows:
-                      text = ' '.join(row['Статус строительства'].casefold().replace('ё','е').split())
-                      yes = bool(re.search(r'\b(выда(?:н|но|на|ны)|получ(?:ен|ена|ено|ены)|оформлен[оаы]?)\b', text))
-                      no = bool(re.search(r'\b(?:не\s+(?:выдан|выдано|получен|получено|оформлен|оформлено)|без\s+зос|отказ\w*|ожида\w*|план\w*|заявлен\w*|направлен\w*|подан\w*|выдач\w*\s+(?:будет|запланирована))\b', text))
-                      affirmative |= yes and not no
-                      not_issued |= no and not yes
-                      incomplete |= yes and no
-                      unclassified |= not yes and not no
-                  return {'source_available': True, 'status_probe_valid': True,
-                          'status_affirmative_candidate_present': affirmative,
-                          'status_negative_or_pending_candidate_present': not_issued,
-                          'status_mixed_candidate_present': incomplete, 'status_unclassified_present': unclassified}, count
+                  rows = query(client, statement, params)
+                  value = rows[0]['count'] if len(rows) == 1 and set(rows[0]) == {'count'} else None
+                  return value if type(value) is int and value >= 0 else None
               except Exception:
-                  return {'source_available': True, 'status_probe_valid': False}, count
+                  return None
+          
+          def analyze(client):
+              base = ' FROM `Объекты`'
+              total = count(client, 'SELECT COUNT(*) AS count' + base)
+              distinct_id = count(client, 'SELECT COUNT(DISTINCT `_id`) AS count' + base)
+              sql_zos = count(client, 'SELECT COUNT(*) AS count' + base + ' ' + WHERE_STATUS, ['%ЗОС%'])
+              result = {
+                  'total_valid': total is not None,
+                  'distinct_id_valid': distinct_id is not None,
+                  'total_equals_distinct_id': total is not None and total == distinct_id,
+                  'query_like_zos_valid': sql_zos is not None,
+                  'grouped_status_shape_valid': False,
+              }
+              try:
+                  groups = query(client, 'SELECT `Статус строительства`, COUNT(*) AS count'
+                                 + base + ' GROUP BY `Статус строительства` LIMIT 501')
+                  if len(groups) > 500 or any(set(row) != {STATUS, 'count'}
+                      or (row[STATUS] is not None and not isinstance(row[STATUS], str))
+                      or type(row['count']) is not int or row['count'] < 1 for row in groups):
+                      return result
+                  normalized = Counter()
+                  nraw = Counter()
+                  for row in groups:
+                      key = ' '.join((row[STATUS] or '').casefold().replace('ё','е').split())
+                      normalized[key] += row['count']
+                      nraw[key] += 1
+                  issued = sum(number for status,number in normalized.items()
+                               if TOKEN.search(status) and YES.search(status) and not NO.search(status))
+                  tightly_associated = sum(number for status,number in normalized.items()
+                                           if NEAR.search(status) and not NO.search(status))
+                  zos_token = sum(number for status,number in normalized.items() if TOKEN.search(status))
+                  total_grouped = sum(normalized.values())
+                  result.update(
+                      grouped_status_shape_valid=True, grouped_totals_equal=total is not None and total == total_grouped,
+                      blank_status_exists=normalized.get('',0) > 0,
+                      normalized_duplicate_variants_exist=any(n > 1 for n in nraw.values()),
+                      normalized_zos_equals_sql_like=sql_zos is not None and sql_zos == zos_token,
+                      affirmative_exists=issued > 0, all_normalized_zos_affirmative=zos_token > 0 and zos_token == issued,
+                      all_normalized_zos_tightly_associated=zos_token > 0 and zos_token == tightly_associated,
+                      remaining_objects_exist=issued < total_grouped,
+                  )
+              except Exception:
+                  pass
+              return result
           
           def main():
-              report, count = snapshot_flags()
-              report['anonymous_snapshot_access_denied'] = private_bucket()
+              report = {'source_available': False}
               try:
-                  source, live = source_checks()
-                  report.update(source, snapshot_prescriptions_match_source=live is not None and count == live)
+                  token = (DIR/'ditable-objects.token').read_text(encoding='utf-8').strip()
+                  if token:
+                      client = ditable.Ditable(token)
+                      del token
+                      report.update(analyze(client), source_available=True)
               except Exception:
-                  report.update(source_available=False, snapshot_prescriptions_match_source=False)
+                  pass
               print(json.dumps(report, ensure_ascii=False))
           if __name__ == '__main__':
               main()
