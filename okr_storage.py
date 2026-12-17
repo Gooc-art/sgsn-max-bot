@@ -87,7 +87,6 @@ def put_snapshot(storage: Storage, snapshot: dict, max_bytes: int, opener: urlli
     digest = hashlib.sha256(body).hexdigest()
     headers = {
         "host": HOST,
-        "x-amz-acl": "private",
         "x-amz-content-sha256": digest,
         "x-amz-date": now.strftime("%Y%m%dT%H%M%SZ"),
     }
