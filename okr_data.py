@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import mean
@@ -293,3 +294,20 @@ def sync_forever() -> None:
 
 def allowed_viewers(config: str) -> set[str]:
     return {user_id for user_id in re.split(r"[,\s]+", config) if re.fullmatch(r"[1-9][0-9]{0,18}", user_id)}
+
+
+def publish_viewers_forever(get_viewers) -> None:
+    """Refresh a private copy of the exact set authorized by the bot."""
+    while True:
+        try:
+            storage = okr_storage.configured_storage()
+            if storage:
+                viewer_storage = replace(storage, object_key="okr-viewers.json")
+                payload = {"updated_at": int(time.time()), "max_user_ids": sorted(get_viewers())}
+                okr_storage.put_snapshot(
+                    viewer_storage, payload, 65536,
+                    urllib.request.build_opener(NoRedirect()),
+                )
+        except Exception as error:
+            print(f"OKR access sync error: {type(error).__name__}", file=sys.stderr)
+        time.sleep(60)
