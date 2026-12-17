@@ -1,0 +1,77 @@
+name: nadzor-schema-probe
+on:
+  push:
+    branches: ['ops/nadzor-schema-probe-1218']
+    paths: ['.github/workflows/nadzor-schema-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1
+    runs-on: self-hosted
+    timeout-minutes: 3
+    steps:
+      - name: Require authorized runner
+        run: test "$RUNNER_NAME" = "BOTSGSN"
+      - name: Check out pinned reviewed code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f2b6969843f0f8ff49005ac521cdc655c2612d23
+          persist-credentials: false
+      - name: Report only allowlisted schema availability
+        shell: bash
+        run: |
+          set +x
+          /usr/bin/python3 -B - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+          from urllib.error import HTTPError
+          
+          import ditable
+          
+          ALLOWED = {
+              'Объекты': ('Название объекта', 'Статус строительства', 'Организация',
+                  'Ответсвеный инспектор', 'Ответственный инспектор', 'Программа проведения проверки',
+                  'Включен в реестр', 'Дата снятия с учета', 'Дата снятия с учёта',
+                  'Статус учета', 'Статус учёта', 'Контролируемые лица', 'Субъекты', 'Предписания'),
+              'Организация': ('Название', 'ИНН'),
+              'Контролируемые лица': ('ИНН',),
+              'Субъекты': ('ИНН',),
+              'Предписания': ('Дата выдачи предписания', 'Номер предписания'),
+              'Реестр предписаний': ('Дата выдачи предписания', 'Номер предписания'),
+          }
+          
+          def summarize(tables):
+              cols = {t['name']: {c['name'] for c in t['columns']} for t in tables}
+              return {
+                  'known_tables': {name: {
+                      'exists': name in cols,
+                      'known_columns': {col: col in cols.get(name, ()) for col in names},
+                  } for name, names in ALLOWED.items()},
+                  'known_okr': {prefix: any(name.startswith((prefix + '_', prefix + ' ')) for name in cols)
+                                for prefix in ('1_2', '1_3', '3_3')},
+                  'possible_prescription_table': any(re.search(r'\bпредписан\w*\b', name.casefold())
+                                                     for name in cols),
+              }
+          
+          def main():
+              directory = Path.home() / '.config' / 'sgsn-max-bot'
+              for source, filename in (('registry', 'ditable-objects.token'), ('okr', 'ditable-source.token')):
+                  result = {'source': source, 'available': False}
+                  try:
+                      token = (directory / filename).read_text(encoding='utf-8').strip()
+                      if token:
+                          client = ditable.Ditable(token)
+                          del token
+                          tables = client.base_request('GET', '/metadata/')['metadata']['tables']
+                          result.update(summarize(tables), available=True)
+                  except HTTPError:
+                      pass
+                  except Exception:
+                      pass
+                  print(json.dumps(result, ensure_ascii=False))
+          
+          if __name__ == '__main__':
+              main()
+          PY
