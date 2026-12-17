@@ -31,6 +31,7 @@ import employee_registry
 import gigachat
 import google_sheets
 import inspector_registry
+import okr_data
 import pdf_pages
 import polls
 import vacation_schedule
@@ -950,6 +951,10 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
     ]
     if not target.get("chat_id") or target.get("_private_chat"):
         buttons.append([("🏗️ Кабинет инспектора", "inspector")])
+        okr_viewers = okr_data.allowed_viewers(os.environ.get("SGSN_OKR_ALLOWED_USER_IDS", ""))
+        user_id = normalize_user_id(target.get("user_id"))
+        if user_id in (okr_viewers or ACCESS_ADMIN_USER_IDS) and (okr_link := okr_data.mini_app_link()):
+            buttons.append([("📈 ОКР службы", okr_link)])
     if can_access_administrative(target):
         buttons.insert(0, [ADMINISTRATIVE_BUTTON])
     return buttons
@@ -1974,6 +1979,8 @@ def main() -> int:
         threading.Thread(target=inspector_worker, daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
+    if okr_data.TOKEN_FILE.is_file():
+        threading.Thread(target=okr_data.sync_forever, daemon=True).start()
     if ditable.enabled():
         threading.Thread(target=ditable.sync_forever, daemon=True).start()
     elif google_sheets.enabled():

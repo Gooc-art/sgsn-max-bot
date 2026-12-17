@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>ОКР службы · СГСН ЯНАО</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      --ink: #17302f;
+      --muted: #516864;
+      --teal: #067567;
+      --line: #dce7e4;
+      --paper: #fff;
+      --page: #f4f8f6;
+      --radius: 22px;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: var(--ink);
+      background: var(--page);
+      font-synthesis: none;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; min-width: 280px; }
+    button, input { font: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, input:focus-visible { outline: 3px solid #138c85; outline-offset: 3px; }
+    .wrap { width: min(1120px, calc(100% - 48px)); margin-inline: auto; }
+    .masthead { background: var(--paper); border-bottom: 1px solid var(--line); }
+    .masthead-inner { min-height: 74px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .brand { display: flex; align-items: center; gap: 11px; font-size: 15px; font-weight: 720; letter-spacing: -.025em; }
+    .mark { position: relative; display: inline-block; flex: 0 0 35px; width: 35px; height: 35px; border-radius: 11px; background: #d9eee8; }
+    .mark::before, .mark::after { content: ""; position: absolute; border: 2px solid #126b60; bottom: 8px; border-radius: 2px; }
+    .mark::before { left: 8px; width: 9px; height: 14px; }
+    .mark::after { left: 18px; width: 9px; height: 19px; }
+    main.wrap { padding-block: 34px 46px; }
+    .hero {
+      position: relative;
+      isolation: isolate;
+      display: grid;
+      gap: 20px;
+      grid-template-columns: minmax(0, 1fr) max-content;
+      align-items: end;
+      overflow: hidden;
+      padding: 33px 36px;
+      border-radius: 26px;
+      color: white;
+      background: radial-gradient(ellipse at 86% 6%, #23685c, transparent 66%), #103d38;
+    }
+    .hero::before {
+      content: ""; position: absolute; z-index: -1; width: 520px; height: 520px; right: -108px; top: -228px; border-radius: 50%;
+      background: repeating-radial-gradient(circle, transparent 0 27px, rgba(167, 229, 210, .16) 28px 29px);
+    }
+    h1 { font-size: clamp(36px, 5vw, 61px); line-height: 1.01; letter-spacing: -.068em; margin: 0 0 12px; font-weight: 730; }
+    .hero p { color: #c9e5df; margin: 0; }
+    .sync {
+      padding: 14px 17px;
+      border: 1px solid #82bbac68;
+      background: #163f39b5;
+      border-radius: 14px;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .sync strong { display: flex; align-items: center; gap: 7px; font-weight: 680; }
+    .sync strong::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #83e5c4; }
+    .sync span { color: #c9e5df; }
+    .section-heading { margin: 28px 0 13px; font-size: 20px; letter-spacing: -.04em; font-weight: 725; }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .card, .panel, dialog { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); }
+    .card {
+      display: flex; flex-direction: column; align-items: stretch;
+      text-align: left; color: inherit; min-width: 0;
+      padding: 18px; transition: border-color .16s, background-color .16s;
+    }
+    .card:hover { border-color: #77aa9d; background: #fcfffe; }
+    .card-top, .card-foot, .panel-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .card-title { font-size: 15px; font-weight: 720; }
+    .arrow { position: relative; background: #edf5f2; color: #196b61; border-radius: 10px; width: 31px; height: 31px; flex: 0 0 31px; }
+    .arrow::before { content: ""; width: 7px; height: 7px; position: absolute; top: calc(50% - 5px); left: calc(50% - 2px); border-top: 1.5px solid; border-right: 1.5px solid; }
+    .arrow::after { content: ""; height: 1.5px; width: 11px; position: absolute; top: calc(50% - 1px); left: calc(50% - 5px); background: currentColor; transform: rotate(-45deg); }
+    .figure { font-size: clamp(38px, 4vw, 52px); font-weight: 740; letter-spacing: -.065em; line-height: 1; margin: 13px 0 5px; font-variant-numeric: tabular-nums; }
+    .figure small { font-size: .48em; color: var(--muted); font-weight: 630; letter-spacing: -.035em; }
+    .metric-label { font-size: 13px; min-height: 2.8em; margin: 0 0 14px; color: var(--muted); line-height: 1.4; }
+    .progress { height: 7px; background: #e8f0ed; overflow: hidden; border-radius: 9px; margin-top: auto; }
+    .progress span { display: block; height: 100%; background: var(--teal); border-radius: inherit; }
+    .card-foot { align-items: baseline; margin-top: 9px; font-size: 12px; color: var(--muted); line-height: 1.35; }
+    .card-foot strong { color: #176f61; font-weight: 720; }
+    .secondary { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 14px; margin-top: 16px; }
+    .panel { padding: 19px; }
+    .panel h2 { font-size: 18px; letter-spacing: -.035em; margin: 0; }
+    .panel-sub { font-size: 13px; color: var(--muted); margin: 4px 0 0; }
+    .chart { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; padding: 10px 0 0; }
+    .bar-pair { display: flex; align-items: end; justify-content: center; gap: 5px; height: 126px; border-bottom: 1px solid var(--line); background: repeating-linear-gradient(to top, transparent 0 30px, #edf2ef 30px 31px); }
+    .bar { width: 26px; height: var(--height); max-width: 37%; display: flex; justify-content: center; position: relative; border-radius: 4px 4px 0 0; background: var(--teal); }
+    .bar b { color: var(--ink); font-size: 11px; font-weight: 690; position: absolute; top: -18px; font-variant-numeric: tabular-nums; }
+    .quarter { text-align: center; font-size: 12px; color: var(--muted); padding-top: 6px; }
+    .timing { margin-top: 17px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .timing div { padding: 11px 12px; background: var(--page); border-radius: 12px; color: var(--muted); font-size: 12px; }
+    .timing strong { display: block; color: var(--ink); font-size: 21px; line-height: 1.25; letter-spacing: -.04em; margin-bottom: 2px; }
+    .link-button { padding: 0; border: 0; background: none; text-align: left; color: #0c6d60; font-size: 13px; font-weight: 740; }
+    .link-button:hover { text-decoration: underline; }
+    .activity { padding-top: 10px; margin: 13px 0 0; border-top: 1px solid var(--line); }
+    .activity p { font-size: 12px; color: var(--muted); margin: 3px 0 0; line-height: 1.4; }
+    dialog { width: min(660px, calc(100% - 24px)); max-height: 85dvh; padding: 0; color: var(--ink); box-shadow: 0 24px 80px #17302f4a; }
+    dialog::backdrop { background: #19332dab; }
+    .detail-header { padding: 19px 21px 13px; display: flex; justify-content: space-between; align-items: start; gap: 12px; border-bottom: 1px solid var(--line); }
+    .detail-header h2 { margin: 0 0 4px; font-size: 23px; letter-spacing: -.035em; }
+    .detail-header p { margin: 0; color: var(--muted); font-size: 13px; }
+    .close { background: #edf5f2; border: 0; border-radius: 9px; color: var(--ink); width: 34px; height: 34px; flex: 0 0 34px; font-size: 22px; }
+    .detail-body { padding: 15px 21px 21px; }
+    #search { display: block; width: 100%; padding: 10px 13px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); background: var(--page); }
+    #records { list-style: none; margin: 5px 0 0; padding: 0; }
+    #records li { padding: 12px 0; border-bottom: 1px solid var(--line); line-height: 1.45; }
+    #records strong { font-size: 14px; }
+    #records p { font-size: 13px; margin: 3px 0 0; color: var(--muted); }
+    .tag { display: inline-block; font-size: 11px; line-height: 1.4; font-weight: 680; padding: 3px 7px; border-radius: 8px; margin: 0 0 5px; background: #edf2ef; color: #38504c; }
+    .tag[data-tone="good"] { background: #def1e8; color: #135c46; }
+    .tag[data-tone="attention"] { background: #ffefcf; color: #744700; }
+    .tag[data-tone="risk"] { background: #fae7e5; color: #952b29; }
+    .card[data-tone="attention"] .progress span { background: #be780d; }
+    .card[data-tone="attention"] .card-foot strong { color: #844f00; }
+    .card[data-tone="neutral"] .progress span { background: #819994; }
+    #dashboard-status { margin-top: 20px; color: var(--muted); font-size: 15px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 850px) {
+      .wrap { width: calc(100% - 32px); }
+      .cards { gap: 10px; }
+      .card { padding: 13px; }
+      .card-title { font-size: 14px; }
+      .card-foot { flex-wrap: wrap; }
+    }
+    @media (max-width: 620px) {
+      .wrap { width: calc(100% - 24px); }
+      .masthead-inner { min-height: 58px; }
+      main.wrap { padding-block: 14px 28px; }
+      .hero { border-radius: 19px; padding: 20px 17px 17px; grid-template-columns: 1fr; gap: 14px; }
+      .hero::before { right: -280px; }
+      h1 { margin-bottom: 6px; }
+      .hero p { font-size: 14px; }
+      .sync { padding: 8px 11px; border-radius: 10px; justify-self: start; font-size: 12px; }
+      .section-heading { font-size: 18px; margin: 18px 0 10px; }
+      .cards, .secondary { grid-template-columns: 1fr; gap: 10px; }
+      .card, .panel { border-radius: 15px; padding: 13px 15px; }
+      .card-top .arrow { height: 27px; width: 27px; flex-basis: 27px; }
+      .figure { margin: 5px 0 3px; font-size: 39px; }
+      .metric-label { min-height: 0; margin: 0 0 8px; }
+      .card-foot { margin-top: 6px; }
+      .secondary { margin-top: 10px; }
+      dialog { margin: auto auto max(8px, env(safe-area-inset-bottom)); max-height: 82dvh; border-radius: 19px; }
+      .detail-header, .detail-body { padding-inline: 15px; }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+  </style>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap masthead-inner">
+      <div class="brand"><span class="mark" aria-hidden="true"></span>СГСН ЯНАО</div>
+
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero" aria-labelledby="page-title">
+      <div>
+        <h1 id="page-title">ОКР службы</h1>
+        <p>Показатели за 2026 год</p>
+      </div>
+      <div class="sync">
+        <strong id="updated">Загружаю данные</strong>
+        <span>Обновления в 08:00 и 14:00 · ЯНАО</span>
+      </div>
+    </section>
+
+    <p id="dashboard-status" role="status">Загружаю данные ОКР…</p>
+    <div id="dashboard" hidden>
+      <h2 class="section-heading">Выполнение целей</h2>
+    <div class="cards">
+      <button class="card" data-section="quality" aria-haspopup="dialog">
+        <span class="card-top"><span class="card-title">Знак качества</span><span class="arrow" aria-hidden="true"></span></span>
+        <span id="quality-value" class="figure">—</span>
+        <span class="metric-label">Площадки со знаком «Проверено стройнадзором!»</span>
+        <span class="progress" aria-hidden="true"><span id="quality-progress"></span></span>
+        <span class="card-foot"><strong id="quality-status"></strong><span>Цель 100</span></span>
+      </button>
+      <button class="card" data-section="orders" aria-haspopup="dialog">
+        <span class="card-top"><span class="card-title">Выдача ЗОС</span><span class="arrow" aria-hidden="true"></span></span>
+        <span id="orders-value" class="figure">—</span>
+        <span id="orders-label" class="metric-label">Выданные заключения</span>
+        <span class="progress" aria-hidden="true"><span id="orders-progress"></span></span>
+        <span class="card-foot"><strong id="orders-status"></strong><span>Цель +25%</span></span>
+      </button>
+      <button class="card" data-section="builders" aria-haspopup="dialog">
+        <span class="card-top"><span class="card-title">Рейтинг застройщиков</span><span class="arrow" aria-hidden="true"></span></span>
+        <span id="builders-value" class="figure">—</span>
+        <span id="builders-label" class="metric-label">Застройщики с максимальным баллом</span>
+        <span class="progress" aria-hidden="true"><span id="builders-progress"></span></span>
+        <span class="card-foot"><strong id="builders-status"></strong><span id="builders-total"></span></span>
+      </button>
+    </div>
+
+    <div class="secondary">
+      <section class="panel" aria-labelledby="chart-title">
+        <div class="panel-title">
+          <div><h2 id="chart-title">Заключения по кварталам</h2><p class="panel-sub">Выданные ЗОС</p></div>
+          <button class="link-button" data-section="orders" aria-haspopup="dialog">К реестру ›</button>
+        </div>
+        <div id="quarter-chart" class="chart" role="img"></div>
+      </section>
+      <section class="panel" aria-labelledby="timing-title">
+        <h2 id="timing-title">Срок выдачи ЗОС</h2>
+        <p class="panel-sub">От итоговой проверки до выдачи заключения</p>
+        <div class="timing">
+          <div><strong id="average-days">—</strong>Средний срок по реестру</div>
+          <div><strong id="refusals">—</strong>Отказов в выдаче ЗОС</div>
+        </div>
+        <div class="activity">
+          <button class="link-button" data-section="orders" aria-haspopup="dialog">Посмотреть итоговые проверки ›</button>
+          <p>Цель на год — сократить срок выдачи на 4 рабочих дня.</p>
+        </div>
+      </section>
+    </div>
+    </div>
+  </main>
+
+  <dialog id="detail" aria-labelledby="detail-title">
+    <div class="detail-header">
+      <div><h2 id="detail-title"></h2><p>Записи из ДиТейбла</p></div>
+      <form method="dialog"><button class="close" aria-label="Закрыть">×</button></form>
+    </div>
+    <div class="detail-body">
+      <input id="search" type="search" aria-label="Поиск по строкам" placeholder="Поиск по строкам">
+      <ul id="records" aria-live="polite"></ul>
+    </div>
+  </dialog>
+  <script defer src="https://st.max.ru/js/max-web-app.js"></script>
+  <script defer src="./dashboard.js"></script>
+</body>
+</html>
