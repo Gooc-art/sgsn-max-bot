@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   probe:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == 'e75d35042e784bb3d97040d3b2dcac70616418c8'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == '04091e61ab9ecdf7b4ef1217e32e428fe7156d34'
     runs-on: self-hosted
     timeout-minutes: 3
     steps:
@@ -18,53 +18,57 @@ jobs:
         with:
           ref: f2b6969843f0f8ff49005ac521cdc655c2612d23
           persist-credentials: false
-      - name: Report only allowlisted schema availability
+      - name: Report only fixed SELECT checks
         shell: bash
         run: |
           set +x
           /usr/bin/python3 -B - <<'PY'
           import json
+          import re
           from pathlib import Path
-          from urllib.error import HTTPError
           
           import ditable
           
-          ALLOWED = {
-              'Объекты': ('Дата постановки на учет', 'Дата постановки на учёт', 'Объект снят с учета',
-                  'Действующий', 'На учёте', 'Статус', 'Архив', 'Снятие с учёта', 'Вид лица', 'Роль',
-                  'Организация', 'Предписания'),
-              'Организация': ('Вид лица', 'Роль', 'ОГРН', 'ИНН организации'),
-              'Предписания': ('Дата', 'Дата предписания', 'Дата выдачи', 'Дата составления', 'Выдано',
-                  'Срок исполнения', 'Дата и номер предписания', 'Дата выдачи (направления) предписания',
-                  'Дата направления', 'Дата регистрации', 'Статус', 'Архив'),
-          }
+          PROBES = (
+              ('objects', 'SELECT `_id`, `Организация` FROM `Объекты` LIMIT 1', ('_id','Организация')),
+              ('organizations', 'SELECT `_id` FROM `Организация` LIMIT 1', ('_id',)),
+              ('prescriptions', 'SELECT `_id`, `Дата предписания`, `Номер предписания` FROM `Предписания` LIMIT 1',
+                  ('_id','Дата предписания','Номер предписания')),
+          )
           
-          def summarize(tables):
-              cols = {t['name']: {c['name']: c.get('type') for c in t['columns']} for t in tables}
-              return {'known_tables': {name: {
-                  'known_columns': {col: col in cols.get(name, {}) for col in names},
-                  'known_date_types': {col: cols.get(name, {}).get(col) == 'date' for col in names}
-                                      if name == 'Предписания' else {},
-                  'known_link_types': {col: cols.get(name, {}).get(col) == 'link'
-                                       for col in ('Организация', 'Предписания')} if name == 'Объекты' else {},
-              } for name, names in ALLOWED.items()}}
+          def check(client, sql, columns):
+              response = client.base_request('POST', '/sql/', {'sql': sql, 'convert_keys': True})
+              rows = response.get('results')
+              keys = set(columns)
+              shape = isinstance(rows, list) and len(rows) <= 1 and all(isinstance(r, dict) for r in rows)
+              out = {'success': shape, 'expected_columns_present': False, 'projection_exact': False,
+                     'date_known_scalar_shape': False}
+              if not shape or not rows:
+                  return out
+              row = rows[0]
+              out['expected_columns_present'] = keys.issubset(row)
+              out['projection_exact'] = set(row) == keys
+              if 'Дата предписания' in keys and out['projection_exact']:
+                  value = row['Дата предписания']
+                  out['date_known_scalar_shape'] = isinstance(value, str) and bool(re.fullmatch(
+                      r'(?:\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|\d{2}\.\d{2}\.\d{4})',
+                      value.strip()))
+              return out
           
           def main():
               directory = Path.home() / '.config' / 'sgsn-max-bot'
-              for source, filename in (('registry', 'ditable-objects.token'),):
-                  result = {'source': source, 'available': False}
+              try:
+                  token = (directory / 'ditable-objects.token').read_text(encoding='utf-8').strip()
+                  client = ditable.Ditable(token) if token else None
+                  del token
+              except Exception:
+                  client = None
+              for label, sql, columns in PROBES:
                   try:
-                      token = (directory / filename).read_text(encoding='utf-8').strip()
-                      if token:
-                          client = ditable.Ditable(token)
-                          del token
-                          tables = client.base_request('GET', '/metadata/')['metadata']['tables']
-                          result.update(summarize(tables), available=True)
-                  except HTTPError:
-                      pass
+                      result = check(client, sql, columns) if client else {'success':False}
                   except Exception:
-                      pass
-                  print(json.dumps(result, ensure_ascii=False))
+                      result = {'success':False}
+                  print(json.dumps({'query':label, **result}, ensure_ascii=False))
           
           if __name__ == '__main__':
               main()
