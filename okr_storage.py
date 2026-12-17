@@ -25,10 +25,11 @@ class Storage:
     bucket: str
     access_key: str
     secret_key: str
+    object_key: str = OBJECT_KEY
 
     @property
     def path(self) -> str:
-        return f"/{self.bucket}/{OBJECT_KEY}"
+        return f"/{self.bucket}/{self.object_key}"
 
     @property
     def url(self) -> str:
