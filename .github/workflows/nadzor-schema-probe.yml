@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   probe:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == '1b8ac5bf0488989cda91063071c5a44f835925fc'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == 'a7b22a5888c3e61aa38322161cc909d31017b851'
     runs-on: self-hosted
     timeout-minutes: 3
     steps:
@@ -16,20 +16,70 @@ jobs:
       - name: Check out pinned reviewed code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: b60832e6ea806ed82cfa35f8bcdae6b14cbe25d5
+          ref: 1c56ac66a3ed97d38f4165801cb9bbc978fde472
           persist-credentials: false
-      - name: Report only grouped-status and count consistency checks
+      - name: Report only dual-aggregate production consistency
         shell: bash
         run: |
           set +x
           /usr/bin/python3 -B - <<'PY'
           import json
           import re
+          import subprocess
+          import time
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
           from collections import Counter
           from pathlib import Path
           import ditable
           
           DIR = Path.home() / '.config' / 'sgsn-max-bot'
+          TARGET = '1c56ac66a3ed97d38f4165801cb9bbc978fde472'
+          EXPECTED = {
+              'quality': {'awarded', 'target', 'records'},
+              'orders': {'issued', 'refusals', 'quarters', 'average_days', 'records'},
+              'builders': {'rated', 'perfect', 'conflicts', 'records'},
+          }
+          
+          def snapshot_flags():
+              repo = Path.home() / 'sgsn-max-bot'
+              for _ in range(10):
+                  deployed = False
+                  intact = False
+                  extra = False
+                  count = None
+                  try:
+                      head = subprocess.run(('/usr/bin/git', '-C', str(repo), 'rev-parse', 'HEAD'),
+                                            capture_output=True, timeout=2, check=True, text=True)
+                      deployed = head.stdout.strip() == TARGET
+                      snap = json.loads((DIR/'okr-snapshot.json').read_bytes()) if deployed else {}
+                      intact = (set(snap) == {'year', 'updated_at', 'slot', 'quality', 'orders', 'builders', 'oversight'}
+                                and all(isinstance(snap.get(k), dict) and set(snap[k]) == keys
+                                        and isinstance(snap[k]['records'], list) for k,keys in EXPECTED.items()))
+                      overs = snap.get('oversight')
+                      if isinstance(overs, dict):
+                          extra = set(overs) == {'prescriptions', 'objects'}
+                          if extra:
+                              count = {k: overs[k] for k in ('prescriptions', 'objects')}
+                  except Exception:
+                      pass
+                  if deployed and intact and extra and isinstance(count, dict) and all(type(n) is int and n >= 0 for n in count.values()):
+                      return {'expected_commit_deployed': True, 'existing_sections_intact': True,
+                              'oversight_contains_only_two_aggregates': True, 'counts_valid': True}, count
+                  time.sleep(4)
+              return {'expected_commit_deployed': deployed, 'existing_sections_intact': intact,
+                      'oversight_contains_only_two_aggregates': extra, 'counts_valid': False}, None
+          
+          def private_bucket():
+              url = 'https://storage.yandexcloud.net/sgsnsudservice-data/okr-snapshot.json'
+              try:
+                  with urlopen(Request(url, method='HEAD'), timeout=12) as res:
+                      return False
+              except HTTPError as exc:
+                  return exc.code == 403
+              except Exception:
+                  return False
+          
           STATUS = 'Статус строительства'
           WHERE_STATUS = "WHERE `Статус строительства` LIKE ?"
           YES = re.compile(r'\b(выда(?:н|но|на|ны)|получ(?:ен|ена|ено|ены)|оформлен[оаы]?)\b')
@@ -64,13 +114,14 @@ jobs:
                   'query_like_zos_valid': sql_zos is not None,
                   'grouped_status_shape_valid': False,
               }
+              projected = None
               try:
                   groups = query(client, 'SELECT `Статус строительства`, COUNT(*) AS count'
                                  + base + ' GROUP BY `Статус строительства` LIMIT 501')
                   if len(groups) > 500 or any(set(row) != {STATUS, 'count'}
                       or (row[STATUS] is not None and not isinstance(row[STATUS], str))
                       or type(row['count']) is not int or row['count'] < 1 for row in groups):
-                      return result
+                      return result, None
                   normalized = Counter()
                   nraw = Counter()
                   for row in groups:
@@ -83,6 +134,9 @@ jobs:
                                            if NEAR.search(status) and not NO.search(status))
                   zos_token = sum(number for status,number in normalized.items() if TOKEN.search(status))
                   total_grouped = sum(normalized.values())
+                  if (total is not None and total == total_grouped and total == distinct_id and '' not in normalized
+                          and zos_token == tightly_associated and zos_token == sql_zos):
+                      projected = total - tightly_associated
                   result.update(
                       grouped_status_shape_valid=True, grouped_totals_equal=total is not None and total == total_grouped,
                       blank_status_exists=normalized.get('',0) > 0,
@@ -94,16 +148,24 @@ jobs:
                   )
               except Exception:
                   pass
-              return result
+              return result, projected
           
           def main():
-              report = {'source_available': False}
+              report, actual = snapshot_flags()
+              report['anonymous_snapshot_access_denied'] = private_bucket()
+              report.update(source_available=False, prescription_count_matches=False, object_count_matches=False)
               try:
                   token = (DIR/'ditable-objects.token').read_text(encoding='utf-8').strip()
                   if token:
                       client = ditable.Ditable(token)
                       del token
-                      report.update(analyze(client), source_available=True)
+                      by_status, object_count = analyze(client)
+                      prescribed_count = count(client, 'SELECT COUNT(*) AS count FROM `Предписания`')
+                      report.update(source_available=bool(by_status.get('grouped_status_shape_valid')),
+                                    prescription_count_matches=actual is not None and prescribed_count is not None and
+                                                              actual['prescriptions'] == prescribed_count,
+                                    object_count_matches=actual is not None and object_count is not None and
+                                                          actual['objects'] == object_count)
               except Exception:
                   pass
               print(json.dumps(report, ensure_ascii=False))
