@@ -956,8 +956,12 @@ def handle_poll_menu(target: dict, sess: Session, action: str, text: str) -> Non
 def can_view_okr(target: dict) -> bool:
     if target.get("chat_id") and not target.get("_private_chat"):
         return False
+    return normalize_user_id(target.get("user_id")) in okr_viewer_ids()
+
+
+def okr_viewer_ids() -> set[str]:
     viewers = okr_data.allowed_viewers(os.environ.get("SGSN_OKR_ALLOWED_USER_IDS", ""))
-    return normalize_user_id(target.get("user_id")) in (viewers or ACCESS_ADMIN_USER_IDS)
+    return viewers or set(ACCESS_ADMIN_USER_IDS)
 
 
 def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
@@ -2012,6 +2016,10 @@ def main() -> int:
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if okr_data.TOKEN_FILE.is_file():
         threading.Thread(target=okr_data.sync_forever, daemon=True).start()
+    if okr_storage.configured_storage():
+        threading.Thread(
+            target=okr_data.publish_viewers_forever, args=(okr_viewer_ids,), daemon=True,
+        ).start()
     if ditable.enabled():
         threading.Thread(target=ditable.sync_forever, daemon=True).start()
     elif google_sheets.enabled():
