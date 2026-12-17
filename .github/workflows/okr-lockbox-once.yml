@@ -9,7 +9,7 @@ permissions: {}
 
 jobs:
   write-signing-key:
-    if: github.repository == 'Gooc-art/sgsn-max-bot' && github.ref == 'refs/heads/ops/okr-lockbox-once-1217' && (github.event.created || github.event.before == 'f2b6969843f0f8ff49005ac521cdc655c2612d23') && github.run_attempt == 1
+    if: github.repository == 'Gooc-art/sgsn-max-bot' && github.ref == 'refs/heads/ops/okr-lockbox-once-1217' && github.event.before == '88458fd74bbcc742e9d809d3a904fbafefaf27b0' && github.run_attempt == 1
     runs-on: self-hosted
     timeout-minutes: 3
     permissions:
@@ -31,8 +31,10 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           export PYTHONPATH="$PWD/scripts:$PWD"
           /usr/bin/python3 -B - <<'PY'
+          import base64
           import json
           import os
+          import re
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -42,6 +44,49 @@ jobs:
           AUDIENCE = "https://github.com/Gooc-art/sgsn-max-bot"
           SUBJECT_REF = "refs/heads/ops/okr-lockbox-once-1217"
           SERVICE_ACCOUNT = "ajet23m1p197nbg93866"
+          EXPECTED_SUB = f"repo:Gooc-art/sgsn-max-bot:ref:{SUBJECT_REF}"
+          EXPECTED_ISS = "https://token.actions.githubusercontent.com"
+
+          def verify_claims(jwt):
+              parts = jwt.split(".")
+              if len(parts) != 3 or len(parts[1]) > 16384:
+                  raise SetupError("Invalid GitHub OIDC token structure.")
+              payload = parts[1] + "=" * (-len(parts[1]) % 4)
+              claims = json.loads(base64.urlsafe_b64decode(payload))
+              sub = claims.get("sub")
+              aud = claims.get("aud")
+              issuer_ok = claims.get("iss") == EXPECTED_ISS
+              subject_ok = sub == EXPECTED_SUB
+              audience_ok = aud == AUDIENCE or aud == [AUDIENCE]
+              print(f"::notice::OIDC issuer_match={issuer_ok} subject_match={subject_ok} audience_match={audience_ok}.")
+              if not subject_ok and isinstance(sub, str):
+                  if re.fullmatch(r"repo:Gooc-art/sgsn-max-bot:ref:refs/heads/[A-Za-z0-9._/-]{1,120}", sub):
+                      print(f"::notice::Observed public branch subject: {sub}")
+              if not audience_ok:
+                  options = [aud] if isinstance(aud, str) else aud if isinstance(aud, list) else []
+                  for value in options[:5]:
+                      if isinstance(value, str) and value in {"https://github.com/Gooc-art", "Gooc-art", AUDIENCE}:
+                          print(f"::notice::Observed public GitHub audience: {value}")
+              if not (issuer_ok and subject_ok and audience_ok):
+                  raise SetupError("GitHub OIDC claims did not match the authorized identity.")
+
+          def classify_oauth_error(response):
+              try:
+                  doc = json.loads(response.read(8192))
+                  enum = doc.get("error")
+                  description = str(doc.get("error_description", "")).casefold()
+              except (ValueError, AttributeError, OSError):
+                  return "unknown", "unclassified"
+              allowed = {"invalid_request", "invalid_grant", "invalid_client", "invalid_token",
+                         "access_denied", "unauthorized_client", "unsupported_grant_type",
+                         "invalid_target", "server_error", "temporarily_unavailable"}
+              checks = [("audience", ("audience",)), ("subject", ("subject", "federated credential")),
+                        ("issuer", ("issuer",)), ("signature/JWKS", ("signature", "jwks", "jwk", "key id")),
+                        ("token validity", ("expired", "not yet valid", "expiration")),
+                        ("federation", ("federation",)), ("account", ("service account",)),
+                        ("permission", ("permission", "forbidden", "not allowed"))]
+              return (enum if isinstance(enum, str) and enum in allowed else "unknown",
+                      next((label for label, keys in checks if any(k in description for k in keys)), "unclassified"))
 
           def federated_token():
               base = os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_URL")
@@ -53,6 +98,7 @@ jobs:
               oidc_parameters["audience"] = AUDIENCE
               oidc_url = endpoint._replace(query=urllib.parse.urlencode(oidc_parameters)).geturl()
               oidc_jwt = json.loads(cloud_request("GitHub OIDC exchange", oidc_url, bearer))["value"]
+              verify_claims(oidc_jwt)
               body = urllib.parse.urlencode({
                   "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
                   "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
@@ -69,7 +115,9 @@ jobs:
                   with OPENER.open(request, timeout=15) as result:
                       token = json.loads(result.read(131072))["access_token"]
               except urllib.error.HTTPError as error:
-                  raise SetupError(f"Yandex workload exchange returned HTTP {error.code}.") from None
+                  with error:
+                      oauth_error, classification = classify_oauth_error(error)
+                  raise SetupError(f"Yandex workload exchange returned HTTP {error.code}; OAuth={oauth_error}; category={classification}.") from None
               if not isinstance(token, str) or not token.startswith("t1."):
                   raise SetupError("Yandex workload exchange did not return an IAM token.")
               return token
