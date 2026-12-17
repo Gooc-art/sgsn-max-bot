@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -26,6 +27,11 @@ APP_URL = f"{ORIGIN}/okr.html"
 ENV_FILE = okr_data.STATE_DIR / "okr-storage.env"
 DROP_IN = Path.home() / ".config" / "systemd" / "user" / f"{SERVICE}.d" / "zz-okr-object-storage.conf"
 OPENER = urllib.request.build_opener(okr_data.NoRedirect())
+STORAGE_ERRORS = {
+    "AccessDenied", "AuthorizationHeaderMalformed", "ExpiredToken", "InvalidAccessKeyId",
+    "InvalidArgument", "InvalidRequest", "InvalidToken", "NoSuchBucket", "NoSuchKey",
+    "RequestTimeTooSkewed", "SignatureDoesNotMatch", "XAmzContentSHA256Mismatch",
+}
 
 
 class SetupError(Exception):
@@ -51,7 +57,15 @@ def get(url: str, *, origin: bool = False, preflight: bool = False, limit: int =
         with OPENER.open(request, timeout=12) as result:
             return result.status, result.headers.get("Access-Control-Allow-Origin", ""), result.read(limit)
     except urllib.error.HTTPError as error:
-        return error.code, "", b""
+        return error.code, "", error.read(8192)
+
+
+def storage_error(body: bytes) -> str:
+    try:
+        code = ElementTree.fromstring(body).findtext("Code")
+    except ElementTree.ParseError:
+        return ""
+    return f", {code}" if code in STORAGE_ERRORS else ""
 
 
 def signed_snapshot(storage: okr_storage.Storage) -> tuple[int, str, bytes]:
@@ -131,12 +145,14 @@ def connect(username: str, access_key: str, secret_key: str) -> None:
     if not all(re.fullmatch(r"[A-Za-z0-9._+/=-]+", value) for value in (access_key, secret_key)):
         raise SetupError("Set the two Object Storage values in GitHub Actions Secrets.")
     storage = okr_storage.Storage(BUCKET, access_key, secret_key)
-    status, origin, _ = signed_snapshot(storage)
+    status, origin, body = signed_snapshot(storage)
     if status == 404:
         okr_storage.put_snapshot(storage, {"check": "okr-storage"}, okr_data.MAX_SNAPSHOT_BYTES, OPENER)
-        status, origin, _ = signed_snapshot(storage)
-    if status != 200 or origin != ORIGIN:
-        raise SetupError(f"Object Storage signed read or CORS check failed (HTTP {status}).")
+        status, origin, body = signed_snapshot(storage)
+    if status != 200:
+        raise SetupError(f"Object Storage signed read failed (HTTP {status}{storage_error(body)}).")
+    if origin != ORIGIN:
+        raise SetupError("Object Storage signed read succeeded but the response is missing the expected CORS origin.")
     check_private(storage)
 
     settings = {
@@ -173,10 +189,14 @@ def main() -> None:
         if mode == ["connect"]:
             connect(username, access_key, secret_key)
     except SetupError as error:
+        print(f"::error::{error}")
         raise SystemExit(str(error)) from None
     except urllib.error.HTTPError as error:
-        raise SystemExit(f"OKR setup request failed with HTTP {error.code}.") from None
+        message = f"OKR setup request failed (HTTP {error.code}{storage_error(error.read(8192))})."
+        print(f"::error::{message}")
+        raise SystemExit(message) from None
     except Exception as error:
+        print(f"::error::OKR setup failed ({type(error).__name__}).")
         raise SystemExit(f"OKR setup failed ({type(error).__name__}).") from None
 
 
