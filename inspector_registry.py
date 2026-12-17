@@ -178,7 +178,14 @@ def checks_in_period(rows: list[list[str]], period: Period) -> tuple[list[list[s
         if window is None:
             undated += 1
         elif window.start <= period.end and period.start <= window.end:
-            included.append([*row[:-1], " ".join(filter(None, (row[-1], note)))])
+            if has_date and window.start < window.end:
+                # Normalize a bare date range while retaining any conditions in the original term.
+                first, last = DATE.finditer(term)
+                prefix = term[:first.start()].strip().casefold()
+                suffix = term[last.end():].strip().casefold()
+                if prefix in {"", "с"} and suffix in {"", "г.", "года"}:
+                    term = f"с {window.start:%d.%m.%Y} по {window.end:%d.%m.%Y}"
+            included.append([*row[:4], term, *row[5:-1], " ".join(filter(None, (row[-1], note)))])
     return included, undated
 
 

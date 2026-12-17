@@ -1109,7 +1109,11 @@ def inspector_worker() -> None:
                     )
                     write_inspector_pdf(pdf, rows, caption, widths, hyperlink_column=7 if period else None)
                     if can_deliver():
-                        upload_and_send_files(target, [xlsx, pdf], caption, can_deliver=can_deliver)
+                        if period:
+                            upload_and_send_files(target, [pdf], f"📄 PDF · {caption}", can_deliver=can_deliver)
+                            upload_and_send_files(target, [xlsx], f"📊 Excel · {title}", can_deliver=can_deliver)
+                        else:
+                            upload_and_send_files(target, [xlsx, pdf], caption, can_deliver=can_deliver)
             with menu_lock:
                 if can_deliver():
                     if period:

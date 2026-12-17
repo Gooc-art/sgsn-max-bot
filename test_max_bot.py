@@ -248,10 +248,15 @@ class MaxBotTest(unittest.TestCase):
 
         def capture_report(recipient, paths, caption, *, can_deliver):
             self.assertTrue(can_deliver())
-            self.assertEqual([path.suffix for path in paths], [".xlsx", ".pdf"])
-            self.assertTrue(paths[1].read_bytes().startswith(b"%PDF-"))
-            with zipfile.ZipFile(paths[0]) as workbook:
-                reports.append((recipient, caption, workbook.read("xl/worksheets/sheet1.xml").decode()))
+            contents = {}
+            for path in paths:
+                if path.suffix == ".pdf":
+                    self.assertTrue(path.read_bytes().startswith(b"%PDF-"))
+                    contents[".pdf"] = ""
+                else:
+                    with zipfile.ZipFile(path) as workbook:
+                        contents[path.suffix] = workbook.read("xl/worksheets/sheet1.xml").decode()
+            reports.append((recipient, caption, contents))
 
         with (
             mock.patch.object(b, "show_menu") as menu,
@@ -300,13 +305,13 @@ class MaxBotTest(unittest.TestCase):
 
         self.assertEqual(load_objects.call_args.args[1], "Иванов Иван Иванович")
         self.assertEqual(menu.call_args.args[0], target)
-        self.assertEqual(reports[0][0], target)
-        self.assertIn("Мой объект", reports[0][2])
-        self.assertIn("Статус строительства", reports[0][2])
-        self.assertEqual(reports[1][0], target)
-        self.assertIn("II квартал 2027", reports[1][1])
+        self.assertEqual([report[0] for report in reports], [target, target, target])
+        self.assertEqual([list(report[2]) for report in reports], [[".xlsx", ".pdf"], [".pdf"], [".xlsx"]])
+        self.assertIn("Мой объект", reports[0][2][".xlsx"])
+        self.assertIn("Статус строительства", reports[0][2][".xlsx"])
+        self.assertIn("PDF · Мои проверки · II квартал 2027", reports[1][1])
         self.assertIn("Строк без определённого периода — 1", reports[1][1])
-        self.assertNotIn("Мой объект", reports[1][2])
+        self.assertNotIn("Мой объект", reports[2][2][".xlsx"])
 
     def test_inspector_files_share_one_max_message(self):
         target = {"user_id": 42}
