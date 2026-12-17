@@ -1,0 +1,88 @@
+name: OKR Lockbox one-off
+
+on:
+  push:
+    branches: [ops/okr-lockbox-once-1217]
+    paths: [.github/workflows/okr-lockbox-once.yml]
+
+permissions: {}
+
+jobs:
+  write-signing-key:
+    if: github.repository == 'Gooc-art/sgsn-max-bot' && github.ref == 'refs/heads/ops/okr-lockbox-once-1217' && (github.event.created || github.event.before == 'f2b6969843f0f8ff49005ac521cdc655c2612d23') && github.run_attempt == 1
+    runs-on: self-hosted
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require BOTSGSN
+        run: test "$RUNNER_NAME" = "BOTSGSN-sgsn-max-bot"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Write the derived signing key to Lockbox
+        env:
+          SGSN_OKR_DEPLOY_MAX_TOKEN: ${{ secrets.MAX_TOKEN }}
+          SGSN_OKR_LOCKBOX_SECRET_ID: ${{ vars.SGSN_OKR_LOCKBOX_SECRET_ID }}
+        run: |
+          set -eu
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          export PYTHONPATH="$PWD/scripts:$PWD"
+          /usr/bin/python3 -B - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from deploy_okr_menu import SetupError, cloud_request, max_signing_key, put_lockbox_key
+          from connect_okr_storage import service_environment
+
+          AUDIENCE = "https://github.com/Gooc-art/sgsn-max-bot"
+          SUBJECT_REF = "refs/heads/ops/okr-lockbox-once-1217"
+          SERVICE_ACCOUNT = "ajet23m1p197nbg93866"
+
+          def federated_token():
+              base = os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_URL")
+              bearer = os.environ.pop("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+              endpoint = urllib.parse.urlsplit(base)
+              if endpoint.scheme != "https" or not endpoint.hostname or not endpoint.hostname.endswith(".actions.githubusercontent.com"):
+                  raise SetupError("Unexpected GitHub OIDC provider.")
+              oidc_parameters = dict(urllib.parse.parse_qsl(endpoint.query))
+              oidc_parameters["audience"] = AUDIENCE
+              oidc_url = endpoint._replace(query=urllib.parse.urlencode(oidc_parameters)).geturl()
+              oidc_jwt = json.loads(cloud_request("GitHub OIDC exchange", oidc_url, bearer))["value"]
+              body = urllib.parse.urlencode({
+                  "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                  "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                  "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
+                  "audience": SERVICE_ACCOUNT,
+                  "subject_token": oidc_jwt,
+              }).encode()
+              request = urllib.request.Request(
+                  "https://auth.yandex.cloud/oauth/token", data=body,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"},
+              )
+              from connect_okr_storage import OPENER
+              try:
+                  with OPENER.open(request, timeout=15) as result:
+                      token = json.loads(result.read(131072))["access_token"]
+              except urllib.error.HTTPError as error:
+                  raise SetupError(f"Yandex workload exchange returned HTTP {error.code}.") from None
+              if not isinstance(token, str) or not token.startswith("t1."):
+                  raise SetupError("Yandex workload exchange did not return an IAM token.")
+              return token
+
+          try:
+              if os.environ.get("GITHUB_REF") != SUBJECT_REF or os.environ.get("GITHUB_REPOSITORY") != "Gooc-art/sgsn-max-bot":
+                  raise SetupError("Unexpected repository or branch.")
+              key = max_signing_key(service_environment())
+              put_lockbox_key(key, federated_token())
+          except SetupError as error:
+              print(f"::error::{error}")
+              raise SystemExit(1) from None
+          except Exception as error:
+              print(f"::error::One-off Lockbox write failed ({type(error).__name__}).")
+              raise SystemExit(1) from None
+          PY
