@@ -7,12 +7,12 @@ permissions:
   contents: read
 jobs:
   probe:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ops/nadzor-schema-probe-1218' && github.repository == 'Gooc-art/sgsn-max-bot' && github.run_attempt == 1 && github.event.before == '3ee6c171e70f909d014946be141f0774cb56cf25'
     runs-on: self-hosted
     timeout-minutes: 3
     steps:
       - name: Require authorized runner
-        run: test "$RUNNER_NAME" = "BOTSGSN"
+        run: test "$RUNNER_NAME" = "BOTSGSN-sgsn-max-bot"
       - name: Check out pinned reviewed code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
