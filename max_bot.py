@@ -959,14 +959,52 @@ def can_view_okr(target: dict) -> bool:
     return normalize_user_id(target.get("user_id")) in okr_viewer_ids()
 
 
+# This cache is refreshed by the existing private OKR access publisher.
+# Chat handlers never perform a DITable request or block on that network.
+_okr_employee_registry_snapshot: tuple[float, frozenset[str]] = (0.0, frozenset())
+_OKR_EMPLOYEE_REGISTRY_TTL = 125
+
+
+def _okr_ditable_employee_ids() -> frozenset[str]:
+    if not ditable.enabled():
+        return frozenset()
+    client = ditable.Ditable()
+    table = client.find_table()
+    if not table:
+        return frozenset()
+    id_columns = [c for c in table["columns"] if c["name"] == "MAX ID" and c["type"] == "text"]
+    if len(id_columns) != 1:
+        return frozenset()
+    key = id_columns[0]["key"]
+    ids: Counter[str] = Counter()
+    for row in client.list_rows():
+        value = row.get("MAX ID", row.get(key))
+        if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value.strip()):
+            ids[value.strip()] += 1
+    return frozenset(user_id for user_id, count in ids.items() if count == 1)
+
+
 def okr_viewer_ids() -> set[str]:
-    viewers = okr_data.allowed_viewers(os.environ.get("SGSN_OKR_ALLOWED_USER_IDS", ""))
-    return viewers or set(ACCESS_ADMIN_USER_IDS)
+    admins = {normalize_user_id(user_id) for user_id in ACCESS_ADMIN_USER_IDS}
+    configured = okr_data.allowed_viewers(os.environ.get("SGSN_OKR_ALLOWED_USER_IDS", "")) or admins
+    admitted = load_allowed_users() | admins
+    refreshed_at, employees = _okr_employee_registry_snapshot
+    if time.monotonic() - refreshed_at >= _OKR_EMPLOYEE_REGISTRY_TTL:
+        employees = frozenset()
+    return admitted & (configured | employees)
 
 
 def okr_dashboard_viewer_ids() -> set[str]:
-    admitted = load_allowed_users() | {normalize_user_id(user_id) for user_id in ACCESS_ADMIN_USER_IDS}
-    return okr_viewer_ids() & admitted
+    global _okr_employee_registry_snapshot
+    try:
+        employees = _okr_ditable_employee_ids()
+    except Exception as error:
+        # Keep the existing explicitly approved audience if the registry is unavailable.
+        # Never log row contents, endpoint credentials, or IDs.
+        print(f"OKR employee access refresh unavailable: {type(error).__name__}", file=sys.stderr)
+        employees = frozenset()
+    _okr_employee_registry_snapshot = (time.monotonic(), employees)
+    return okr_viewer_ids()
 
 
 def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
