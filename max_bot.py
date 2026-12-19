@@ -1027,13 +1027,20 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
     ]
     if not target.get("chat_id") or target.get("_private_chat"):
         buttons.append([("🏗️ Кабинет инспектора", "inspector")])
-        if assignments.configured_token():
-            buttons.append([("📋 Поручения", "assignments")])
+        buttons.append([("📋 Контроль исполнения", "assignment_control")])
         if can_view_okr(target) and (okr_link := okr_data.mini_app_link()):
             buttons.append([("📈 ОКР службы", "okr_open" if okr_storage.configured_storage() else okr_link)])
     if can_access_administrative(target):
         buttons.insert(0, [ADMINISTRATIVE_BUTTON])
     return buttons
+
+
+def assignment_control_buttons() -> KeyboardRows:
+    return [
+        [("📌 Поручения", "assignments")],
+        [("📊 Дашборд поручений", "assignments:dashboard")],
+        [("🏠 Главное меню", "main")],
+    ]
 
 
 def inspector_buttons() -> list[list[tuple[str, str]]]:
@@ -1053,9 +1060,7 @@ def assignment_list(tasks: list[assignments.Assignment], page: int) -> tuple[str
             ("←", page - 1), ("→", page + 1),
         ) if 0 <= index <= last]
         buttons.append(navigation)
-    if assignments.dashboard_ready():
-        buttons.append([("📊 Дашборд поручений", "assignments:dashboard")])
-    buttons.append([("🏠 Главное меню", "main")])
+    buttons.append(nav_buttons("assignment_control"))
     heading = f"Поручения · {len(tasks)}" if tasks else "Нет поручений в твоей зоне доступа."
     return heading + (f" · стр. {page + 1}/{last + 1}" if last else ""), buttons
 
@@ -1094,10 +1099,10 @@ def assignment_response(client: ditable.Ditable, user_id: str, choice: Assignmen
     viewer, tasks = assignments.load(client, user_id)
     if operation == "dashboard":
         if not assignments.dashboard_ready():
-            return "Дашборд поручений пока не подключён.", [nav_buttons("assignments")], ""
+            return "Дашборд поручений пока не подключён.", [nav_buttons("assignment_control")], ""
         launch = MiniAppLaunch(okr_data.mini_app_username(), assignments.dashboard_launch(user_id, TOKEN, tasks))
         return "Дашборд поручений. Ссылка действует 3 минуты.", [
-            [("📊 Открыть дашборд", launch)], [("🔄 Обновить ссылку", "assignments:dashboard")], nav_buttons("assignments"),
+            [("📊 Открыть дашборд", launch)], [("🔄 Обновить ссылку", "assignments:dashboard")], nav_buttons("assignment_control"),
         ], ""
     if operation in {"task", "comment"}:
         task = next((record for record in tasks if record.id == row_id), None)
@@ -1949,14 +1954,28 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
     sess.poll_draft = None
 
-    assignment_action = callback_id and (action == "assignments" or action.startswith("assignments:"))
+    assignment_action = callback_id and (action in {"assignment_control", "assignments"} or action.startswith("assignments:"))
     assignment_input = sess.assignment_comment and not (payload or callback_id or text.startswith("/"))
     if assignment_action or assignment_input:
         if (target.get("chat_id") and not target.get("_private_chat")) or not target.get("user_id"):
             send_text(target, "Поручения доступны в личном чате с ботом.")
             return
+        if action == "assignment_control":
+            sess.assignment_request = None
+            sess.assignment_comment = ""
+            sess.step = ""
+            sess.consultation = None
+            sess.pdf_document = None
+            sess.pdf_merge = None
+            sess.case_lookup = None
+            sess.case_choices.clear()
+            show_menu(target, "Контроль исполнения", assignment_control_buttons())
+            return
         if not assignments.configured_token():
-            show_menu(target, "База поручений пока не подключена.", main_buttons(target))
+            show_menu(target, "База поручений пока не подключена.", assignment_control_buttons())
+            return
+        if action == "assignments:dashboard" and not assignments.dashboard_ready():
+            show_menu(target, "Дашборд поручений пока не подключён.", assignment_control_buttons())
             return
         if assignment_input and not 0 < len(text) <= assignments.COMMENT_LIMIT:
             send_text(target, f"Отправь комментарий до {assignments.COMMENT_LIMIT} символов.")

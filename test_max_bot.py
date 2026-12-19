@@ -234,11 +234,35 @@ class MaxBotTest(unittest.TestCase):
                         for i, payload in enumerate(("start", "administrative", "period", "period_current", "court:all", "run_confirm")):
                             b.handle(target, "", payload, f"cb{i}")
 
-        self.assertEqual(menus[0], ["administrative", "consultant", "employee_id", "vacation", "pdf_tools", "polls", "inspector"])
+        self.assertEqual(menus[0], [
+            "administrative", "consultant", "employee_id", "vacation", "pdf_tools", "polls", "inspector", "assignment_control",
+        ])
         self.assertEqual(menus[1], ["case_lookup", "case_watches", "period_current", "month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual({call[2]["message_id"] for call in calls[1:]}, {"menu-1"})
         self.assertEqual(b.sessions["42"].step, "running")
+
+    def test_assignment_control_menu_works_before_ditable_is_connected(self):
+        target = {"user_id": 42}
+        group = {"user_id": 42, "chat_id": 500}
+        with (
+            mock.patch.object(b.assignments, "configured_token", return_value=""),
+            mock.patch.object(b, "safe_ack_callback"),
+            mock.patch.object(b, "show_menu") as show,
+            mock.patch.object(b, "send_text") as send,
+            mock.patch.object(b, "assignment_queue") as work,
+        ):
+            self.assertIn([("📋 Контроль исполнения", "assignment_control")], b.main_buttons(target))
+            self.assertNotIn([("📋 Контроль исполнения", "assignment_control")], b.main_buttons(group))
+            b.handle(target, "", "assignment_control", "control")
+            self.assertEqual(show.call_args.args[1], "Контроль исполнения")
+            self.assertEqual([row[0][1] for row in show.call_args.args[2]], ["assignments", "assignments:dashboard", "main"])
+            for index, action in enumerate(("assignments", "assignments:dashboard")):
+                b.handle(target, "", action, f"pending-{index}")
+                self.assertIn("База поручений пока не подключена", show.call_args.args[1])
+            b.handle(group, "", "assignment_control", "group")
+            self.assertIn("личном чате", send.call_args.args[1])
+            work.put_nowait.assert_not_called()
 
     def test_okr_storage_link_requires_the_viewer_role_and_a_private_chat(self):
         settings = {
