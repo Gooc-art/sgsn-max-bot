@@ -122,6 +122,30 @@
     .card[data-tone="attention"] .card-foot strong { color: #844f00; }
     .card[data-tone="neutral"] .progress span { background: #819994; }
     #dashboard-status { margin-top: 20px; color: var(--muted); font-size: 15px; }
+    .assignment-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 20px 0; }
+    .assignment-metric { text-align: left; padding: 14px 16px; border-left: 4px solid var(--teal); }
+    .assignment-metric strong { display: block; font-size: clamp(24px, 4vw, 36px); }
+    .assignment-metric span { color: var(--muted); font-size: 14px; }
+    .assignment-metric.risk { border-left-color: #b94538; }
+    .assignment-metric.review { border-left-color: #b86514; }
+    .assignment-metric.closed { border-left-color: #368457; }
+    .assignment-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 12px; }
+    .assignment-filters label { display: grid; gap: 6px; min-width: 0; font-size: 14px; }
+    .assignment-filters input, .assignment-filters select {
+      max-width: 100%; width: 100%; min-width: 0; min-height: 44px; padding: 7px 10px;
+      font: inherit; color: var(--ink); background: var(--paper); border: 1px solid #aebfba; border-radius: 9px;
+    }
+    .assignment-filters :focus-visible { outline: 3px solid #138c85; outline-offset: 3px; }
+    #assignment-list { display: grid; gap: 10px; }
+    #assignment-list details { padding: 14px 16px; overflow-wrap: anywhere; }
+    #assignment-list summary { cursor: pointer; font-weight: 680; }
+    #assignment-list summary .tag { margin: 6px 0 2px 6px; }
+    #assignment-list p { margin: 10px 0 0; white-space: pre-wrap; }
+    @media (max-width: 600px) {
+      .assignment-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .assignment-metric { padding: 9px 10px; border-radius: 13px; }
+      .assignment-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
     [hidden] { display: none !important; }
     @media (max-width: 850px) {
       .wrap { width: calc(100% - 32px); }
@@ -161,7 +185,7 @@
     </div>
   </header>
 
-  <main class="wrap">
+  <main class="wrap" id="okr-main">
     <section class="hero" aria-labelledby="page-title">
       <div>
         <h1 id="page-title">ОКР службы</h1>
@@ -221,6 +245,34 @@
         </div>
       </section>
     </div>
+    </div>
+  </main>
+
+  <main class="wrap" id="assignments-main" hidden>
+    <section class="hero" aria-labelledby="assignments-title">
+      <div><h1 id="assignments-title">Поручения</h1><p id="assignments-updated"></p></div>
+    </section>
+    <p id="assignments-status" role="status">Загружаю поручения…</p>
+    <div id="assignments-dashboard" hidden>
+      <div class="assignment-metrics" aria-label="Сводка">
+        <div class="panel assignment-metric"><strong id="assignments-active">0</strong><span>Активные</span></div>
+        <div class="panel assignment-metric risk"><strong id="assignments-overdue">0</strong><span>Просроченные</span></div>
+        <div class="panel assignment-metric review"><strong id="assignments-ready">0</strong><span>К проверке</span></div>
+        <div class="panel assignment-metric closed"><strong id="assignments-closed">0</strong><span>Закрытые</span></div>
+      </div>
+      <div class="panel assignment-filters" aria-label="Фильтры поручений">
+        <label>Подразделение<select id="assignments-unit"><option value="">Все</option></select></label>
+        <label>Исполнитель<select id="assignments-employee"><option value="">Все</option></select></label>
+        <label>Состояние<select id="assignments-filter">
+          <option value="">Все</option><option value="active">Активные</option><option value="overdue">Просроченные</option>
+          <option value="ready">К проверке</option><option value="closed">Закрытые</option><option value="cancelled">Отменённые</option>
+        </select></label>
+        <label>Срок с<input id="assignments-from" type="date"></label>
+        <label>Срок по<input id="assignments-to" type="date"></label>
+      </div>
+      <h2 class="section-heading">Список поручений</h2>
+      <p id="assignments-empty" role="status" hidden>По выбранным условиям поручений нет.</p>
+      <div id="assignment-list"></div>
     </div>
   </main>
 

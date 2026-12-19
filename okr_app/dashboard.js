@@ -129,14 +129,112 @@ dialog.addEventListener("keydown", event => {
 });
 
 function snapshotUrl(payload) {
-  if (!/^[A-Za-z0-9_-]{1,512}$/.test(payload) || payload.length % 4 === 1) return null;
-  const decoded = atob(payload.replaceAll("-", "+").replaceAll("_", "/"));
-  const [bucket, query, extra] = decoded.split("?");
-  if (extra !== undefined || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) || !query) return null;
-  const url = new URL(`https://storage.yandexcloud.net/${bucket}/okr-snapshot.json?${query}`);
+  if (!/^[A-Za-z0-9_-]{1,512}$/.test(payload)) return null;
+  const assignments = payload.startsWith("assign_");
+  const encoded = assignments ? payload.slice("assign_".length) : payload;
+  if (encoded.length % 4 === 1) return null;
+  const decoded = atob(encoded.replaceAll("-", "+").replaceAll("_", "/"));
+  const [location, query, extra] = decoded.split("?");
+  if (extra !== undefined || !query) return null;
+  const validLocation = assignments ? /^[a-f0-9]{20}$/ : /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+  if (!validLocation.test(location)) return null;
+  const path = assignments ? `sgsnsudservice-data/assignments/${location}.json` : `${location}/okr-snapshot.json`;
+  const url = new URL(`https://storage.yandexcloud.net/${path}?${query}`);
   if (url.searchParams.get("X-Amz-Algorithm") !== "AWS4-HMAC-SHA256"
       || !/^[a-f0-9]{64}$/.test(url.searchParams.get("X-Amz-Signature") ?? "")) return null;
   return url;
+}
+
+function renderAssignments(snapshot) {
+  if (snapshot?.type !== "assignments" || !Array.isArray(snapshot.tasks)) throw new Error("Invalid assignments dashboard");
+  const tasks = snapshot.tasks;
+  const field = name => get(`assignments-${name}`);
+  const formFields = ["unit", "employee", "filter", "from", "to"];
+  set("assignments-updated", `Обновлено ${dateTime.format(new Date(snapshot.updated_at))}`);
+  for (const name of ["unit", "employee"]) {
+    const values = [...new Set(tasks.map(task => task[name]).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
+    for (const value of values) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = value;
+      field(name).append(option);
+    }
+  }
+  const predicates = {
+    active: task => task.state === "В работе",
+    overdue: task => task.state === "В работе" && Boolean(task.due) && task.due < snapshot.today,
+    ready: task => task.state === "В работе" && task.progress === "Готово к проверке",
+    closed: task => task.state === "Закрыто",
+    cancelled: task => task.state === "Отменено",
+  };
+  const day = value => value ? value.split("-").reverse().join(".") : "Не указан";
+  function card(task) {
+    const details = document.createElement("details");
+    details.className = "panel";
+    const summary = document.createElement("summary");
+    summary.textContent = task.title;
+    const badge = document.createElement("span");
+    badge.className = "tag";
+    badge.dataset.tone = predicates.overdue(task) ? "risk" : predicates.ready(task) ? "attention" : predicates.closed(task) ? "good" : "neutral";
+    badge.textContent = predicates.overdue(task) ? "Просрочено" : predicates.active(task) ? task.progress : task.state;
+    summary.append(badge);
+    details.append(summary);
+    const facts = [
+      ["Подразделение", task.unit], ["Исполнитель", task.employee], ["Срок", day(task.due)],
+      ["Поставлено", task.issued && day(task.issued)], ["Ожидаемый результат", task.expected], ["Комментарий", task.comment],
+    ];
+    for (const [label, value] of facts) {
+      if (!value) continue;
+      const row = document.createElement("p");
+      const caption = document.createElement("strong");
+      caption.textContent = `${label}  `;
+      row.append(caption, value);
+      details.append(row);
+    }
+    return details;
+  }
+  function update() {
+    const [unit, employee, state, from, to] = formFields.map(name => field(name).value);
+    const selected = tasks.filter(task => (!unit || task.unit === unit)
+      && (!employee || task.employee === employee) && (!from || (task.due && task.due >= from))
+      && (!to || (task.due && task.due <= to)));
+    for (const name of ["active", "overdue", "ready", "closed"]) {
+      set(`assignments-${name}`, numbers.format(selected.filter(predicates[name]).length));
+    }
+    const results = state ? selected.filter(predicates[state]) : selected;
+    const list = get("assignment-list");
+    list.replaceChildren();
+    for (const task of results) list.append(card(task));
+    field("empty").hidden = results.length > 0;
+  }
+  for (const name of formFields) field(name).addEventListener("change", update);
+  update();
+  field("status").hidden = true;
+  field("dashboard").hidden = false;
+}
+
+async function loadAssignments(payload) {
+  get("okr-main").hidden = true;
+  get("assignments-main").hidden = false;
+  document.title = "Поручения · СГСН ЯНАО";
+  const stale = "Откройте свежий дашборд через «Поручения» в чате с ботом.";
+  try {
+    const url = snapshotUrl(payload);
+    if (!url) {
+      set("assignments-status", stale);
+      return;
+    }
+    const response = await fetch(url, {cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer"});
+    if (response.status === 403 || response.status === 404) {
+      set("assignments-status", stale);
+    } else if (response.ok) {
+      renderAssignments(await response.json());
+    } else {
+      set("assignments-status", "ДИТейбл временно недоступен. Попробуйте позже.");
+    }
+  } catch {
+    set("assignments-status", "Не удалось загрузить поручения. Попробуйте открыть дашборд заново.");
+  }
 }
 
 async function load() {
@@ -149,6 +247,10 @@ async function load() {
   try {
     const token = new URLSearchParams(launch).get("start_param") ?? "";
     const storageMode = document.querySelector('meta[name="okr-object-storage"]') !== null;
+    if (storageMode && token.startsWith("assign_")) {
+      await loadAssignments(token);
+      return;
+    }
     const signedUrl = storageMode ? snapshotUrl(token) : null;
     const functionUrl = document.querySelector('meta[name="okr-dashboard-function"]')?.content;
     if (storageMode && !signedUrl && !functionUrl) {

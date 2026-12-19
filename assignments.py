@@ -1,0 +1,176 @@
+"""DiTable assignments, employee access and private MAX dashboard data."""
+
+from __future__ import annotations
+
+import base64
+import hmac
+import os
+import re
+import threading
+import urllib.request
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+import ditable
+import okr_data
+import okr_storage
+
+UNITS = "Управления"
+EMPLOYEES = "Сотрудники"
+TASKS = "Поручения"
+ACTIVE = "В работе"
+CLOSED = "Закрыто"
+CANCELLED = "Отменено"
+READY = "Готово к проверке"
+PROGRESS = "Ход исполнения"
+COMMENT = "Комментарий исполнителя"
+COMMENT_LIMIT = 1500
+TIMEZONE = ZoneInfo("Asia/Yekaterinburg")
+ROW_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
+PRIVATE_BUCKET = "sgsnsudservice-data"
+LAUNCH_PREFIX = "assign_"
+UPDATE_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class Assignment:
+    id: str
+    title: str
+    employee_id: str
+    employee: str
+    unit: str
+    issued: str
+    due: str
+    expected: str
+    state: str
+    progress: str
+    comment: str
+
+    def overdue(self, today: date) -> bool:
+        return self.state == ACTIVE and bool(self.due) and self.due < today.isoformat()
+
+
+@dataclass(frozen=True)
+class Viewer:
+    employee_id: str
+    unit: str
+    manager: bool
+    service_manager: bool
+
+    def can_view(self, task: Assignment) -> bool:
+        return (self.can_edit(task) or self.service_manager or (
+            self.manager and bool(self.unit)
+            and (task.unit == self.unit or task.unit.startswith(self.unit + " / "))
+        ))
+
+    def can_edit(self, task: Assignment) -> bool:
+        return task.employee_id == self.employee_id
+
+
+def configured_token() -> str:
+    return os.environ.get("SGSN_ASSIGNMENTS_DITABLE_API_TOKEN", "").strip()
+
+
+def one_link(value: object) -> str:
+    if not isinstance(value, list) or len(value) != 1:
+        return ""
+    link = value[0]
+    row_id = link.get("row_id") if isinstance(link, dict) else link
+    return row_id if isinstance(row_id, str) and ROW_ID.fullmatch(row_id) else ""
+
+
+def text(row: dict, field: str) -> str:
+    value = row.get(field)
+    if field in {"Ожидаемый результат", COMMENT} and isinstance(value, dict):
+        value = value.get("text")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def iso_day(row: dict, field: str) -> str:
+    try:
+        return date.fromisoformat(text(row, field)[:10]).isoformat()
+    except ValueError:
+        return ""
+
+
+def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment]]:
+    staff = {row["_id"]: row for row in client.list_rows(EMPLOYEES)}
+    identities = [row for row in staff.values() if text(row, "Идентификатор МАКС") == user_id]
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", user_id) or len(identities) != 1:
+        raise PermissionError("MAX ID must identify exactly one employee in the assignments base")
+    employee = identities[0]
+    units = {row["_id"]: text(row, "Название") for row in client.list_rows(UNITS)}
+    viewer = Viewer(
+        employee["_id"], units.get(one_link(employee.get("Управление")), ""),
+        user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_MANAGER_IDS", "")),
+        user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_SERVICE_MANAGER_IDS", "")),
+    )
+    visible = []
+    for row in client.list_rows(TASKS):
+        row_id = row["_id"]
+        employee_id = one_link(row.get("Исполнитель"))
+        state = text(row, "Состояние")
+        title = text(row, "Поручение")
+        if not ROW_ID.fullmatch(row_id) or not title or state not in {ACTIVE, CLOSED, CANCELLED}:
+            continue
+        owner = staff.get(employee_id, {})
+        task = Assignment(
+            row_id, title, employee_id, text(owner, "ФИО"), units.get(one_link(owner.get("Управление")), ""),
+            iso_day(row, "Дата постановки"), iso_day(row, "Срок исполнения"), text(row, "Ожидаемый результат"),
+            state, text(row, PROGRESS) or ACTIVE, text(row, COMMENT),
+        )
+        if viewer.can_view(task):
+            visible.append(task)
+    visible.sort(key=lambda task: (task.state != ACTIVE, task.due or date.max.isoformat(), task.title.casefold()))
+    return viewer, visible
+
+
+def change(client: ditable.Ditable, user_id: str, task_id: str, field: str, value: str) -> Assignment:
+    if not ((field == PROGRESS and value in {ACTIVE, READY})
+            or (field == COMMENT and 0 < len(value) <= COMMENT_LIMIT)):
+        raise ValueError("Invalid assignment change")
+    with UPDATE_LOCK:
+        viewer, tasks = load(client, user_id)
+        task = next((row for row in tasks if row.id == task_id), None)
+        if task is None or not viewer.can_edit(task) or task.state != ACTIVE:
+            raise PermissionError("Only the assignee may update an active assignment")
+        attribute = "progress" if field == PROGRESS else "comment"
+        if value != getattr(task, attribute):
+            client.update_rows(TASKS, [{"row_id": task.id, "row": {field: value}}])
+        return replace(task, **{attribute: value})
+
+
+def format_day(day: str) -> str:
+    return date.fromisoformat(day).strftime("%d.%m.%Y") if day else "не указан"
+
+
+def dashboard_ready() -> bool:
+    storage = okr_storage.configured_storage()
+    return (os.environ.get("SGSN_ASSIGNMENTS_DASHBOARD_ENABLED") == "1"
+            and storage is not None and storage.bucket == PRIVATE_BUCKET
+            and bool(okr_data.mini_app_username()))
+
+
+def dashboard_launch(user_id: str, bot_token: str, tasks: list[Assignment]) -> str:
+    storage = okr_storage.configured_storage()
+    if storage is None or storage.bucket != PRIVATE_BUCKET or not bot_token:
+        raise ValueError("The private assignments dashboard is not configured")
+    alias = hmac.digest(bot_token.encode(), f"assignments-dashboard:{user_id}".encode(), "sha256").hex()[:20]
+    storage = replace(storage, object_key=f"assignments/{alias}.json")
+    compact = f"{alias}?{okr_storage.signed_read_query(storage)}"
+    launch = LAUNCH_PREFIX + base64.urlsafe_b64encode(compact.encode()).decode().rstrip("=")
+    if len(launch) > 512:
+        raise ValueError("The assignments launch parameter is too long")
+    stamp = datetime.now(TIMEZONE)
+    rows = []
+    for task in tasks:
+        row = asdict(task)
+        row.pop("employee_id")
+        row.pop("id")
+        rows.append(row)
+    okr_storage.put_snapshot(storage, {
+        "type": "assignments", "updated_at": stamp.isoformat(timespec="seconds"),
+        "today": stamp.date().isoformat(), "tasks": rows,
+    }, okr_data.MAX_SNAPSHOT_BYTES, urllib.request.build_opener(okr_data.NoRedirect()))
+    return launch

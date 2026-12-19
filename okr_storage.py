@@ -61,7 +61,7 @@ def sigv4(
     return scope, signed_headers, hmac.digest(key, signed.encode(), "sha256").hex()
 
 
-def launch_payload(storage: Storage, now: datetime | None = None) -> str:
+def signed_read_query(storage: Storage, now: datetime | None = None) -> str:
     now = now or datetime.now(timezone.utc)
     stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     query = {
@@ -73,8 +73,12 @@ def launch_payload(storage: Storage, now: datetime | None = None) -> str:
     }
     encoded = urllib.parse.urlencode(sorted(query.items()), quote_via=urllib.parse.quote)
     _, _, signature = sigv4(storage, "GET", now, encoded, {"host": HOST}, "UNSIGNED-PAYLOAD")
+    return f"{encoded}&X-Amz-Signature={signature}"
+
+
+def launch_payload(storage: Storage, now: datetime | None = None) -> str:
     # Encode only the bucket and signed query so even a long bucket name fits MAX's 512-character limit.
-    payload = base64.urlsafe_b64encode(f"{storage.bucket}?{encoded}&X-Amz-Signature={signature}".encode()).decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(f"{storage.bucket}?{signed_read_query(storage, now)}".encode()).decode().rstrip("=")
     if len(payload) > 512:
         raise ValueError("The OKR launch payload is too long")
     return payload
