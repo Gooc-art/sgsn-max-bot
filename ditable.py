@@ -102,6 +102,11 @@ class Ditable:
             if len(page) < PAGE_SIZE:
                 return rows
 
+    def update_rows(self, table_name: str, updates: list[dict]) -> None:
+        path = "/rows/" if self.gateway else "/batch-update-rows/"
+        for start in range(0, len(updates), PAGE_SIZE):
+            self.base_request("PUT", path, {"table_name": table_name, "updates": updates[start:start + PAGE_SIZE]})
+
     def sync(self, rows: list[list[str]]) -> None:
         table = self.ensure_table()
         column_keys = {column["name"]: column["key"] for column in table["columns"]}
@@ -125,10 +130,8 @@ class Ditable:
                 if old_values != values:
                     updates.append({"row_id": row_id, "row": values})
 
-        update_path = "/rows/" if self.gateway else "/batch-update-rows/"
         append_path = "/rows/" if self.gateway else "/batch-append-rows/"
-        for start in range(0, len(updates), PAGE_SIZE):
-            self.base_request("PUT", update_path, {"table_name": TABLE_NAME, "updates": updates[start:start + PAGE_SIZE]})
+        self.update_rows(TABLE_NAME, updates)
         for start in range(0, len(additions), PAGE_SIZE):
             self.base_request("POST", append_path, {"table_name": TABLE_NAME, "rows": additions[start:start + PAGE_SIZE]})
 

@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import assignments
 import case_search
 import case_tracking
 import ditable
@@ -124,6 +125,12 @@ class InspectorRequest:
     objects: list[inspector_registry.InspectorObject] | None = None
 
 
+@dataclass(frozen=True)
+class AssignmentRequest:
+    action: str
+    text: str
+
+
 @dataclass
 class Session:
     step: str = ""
@@ -141,6 +148,8 @@ class Session:
     case_lookup: CaseLookup | None = None
     case_choices: dict[str, tuple[str, case_search.Match]] = field(default_factory=dict)
     inspector_request: InspectorRequest | None = None
+    assignment_request: AssignmentRequest | None = None
+    assignment_comment: str = ""
 
 
 @dataclass
@@ -166,6 +175,7 @@ consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(ma
 pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument | PdfMerge, list[int]]] = queue.Queue(maxsize=4)
 case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
 inspector_queue: queue.Queue[tuple[dict, Session, InspectorRequest]] = queue.Queue(maxsize=4)
+assignment_queue: queue.Queue[tuple[dict, Session, AssignmentRequest]] = queue.Queue(maxsize=12)
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("🪪 Получить ID", "employee_id")
 EMPLOYEE_CANCEL_BUTTONS = [[("❌ Отмена", "employee_cancel")]]
@@ -1017,6 +1027,8 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
     ]
     if not target.get("chat_id") or target.get("_private_chat"):
         buttons.append([("🏗️ Кабинет инспектора", "inspector")])
+        if assignments.configured_token():
+            buttons.append([("📋 Поручения", "assignments")])
         if can_view_okr(target) and (okr_link := okr_data.mini_app_link()):
             buttons.append([("📈 ОКР службы", "okr_open" if okr_storage.configured_storage() else okr_link)])
     if can_access_administrative(target):
@@ -1026,6 +1038,102 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
 
 def inspector_buttons() -> list[list[tuple[str, str]]]:
     return [[("🏢 Мои объекты", "inspector_objects")], [INSPECTOR_CHECKS_BUTTON], [("🏠 Главное меню", "main")]]
+
+
+def assignment_list(tasks: list[assignments.Assignment], page: int) -> tuple[str, KeyboardRows]:
+    page_size = 6
+    last = max(0, (len(tasks) - 1) // page_size)
+    page = min(page, last)
+    today = datetime.now(assignments.TIMEZONE).date()
+    buttons = [[(
+        ("🔴 " if task.overdue(today) else "") + task.title[:95], f"assignments:task:{task.id}",
+    )] for task in tasks[page * page_size:(page + 1) * page_size]]
+    if last:
+        navigation = [(label, f"assignments:page:{index}") for label, index in (
+            ("←", page - 1), ("→", page + 1),
+        ) if 0 <= index <= last]
+        buttons.append(navigation)
+    if assignments.dashboard_ready():
+        buttons.append([("📊 Дашборд поручений", "assignments:dashboard")])
+    buttons.append([("🏠 Главное меню", "main")])
+    heading = f"Поручения · {len(tasks)}" if tasks else "Нет поручений в твоей зоне доступа."
+    return heading + (f" · стр. {page + 1}/{last + 1}" if last else ""), buttons
+
+
+def assignment_detail(task: assignments.Assignment, editable: bool, notice: str = "") -> tuple[str, KeyboardRows]:
+    status = task.state if task.state != assignments.ACTIVE else task.progress
+    lines = [task.title, f"Исполнитель: {task.employee or 'не назначен'}", f"Срок: {assignments.format_day(task.due)}",
+             f"Состояние: {status}"]
+    if task.expected:
+        lines.append(f"Ожидаемый результат: {task.expected[:1300]}")
+    if task.comment:
+        lines.append(f"Комментарий: {task.comment[:assignments.COMMENT_LIMIT]}")
+    buttons = []
+    if editable and task.state == assignments.ACTIVE:
+        ready = task.progress == assignments.READY
+        buttons.extend([
+            [("↩️ В работу" if ready else "✅ Готово к проверке", f"assignments:{'active' if ready else 'ready'}:{task.id}")],
+            [("💬 Оставить комментарий", f"assignments:comment:{task.id}")],
+        ])
+    buttons.append(nav_buttons("assignments"))
+    return "\n".join(([notice, ""] if notice else []) + lines), buttons
+
+
+def assignment_response(client: ditable.Ditable, user_id: str, choice: AssignmentRequest) -> tuple[str, KeyboardRows, str]:
+    parts = choice.action.split(":")
+    operation = parts[1] if len(parts) >= 2 else ""
+    row_id = parts[2] if len(parts) == 3 else ""
+    if operation in {"active", "ready", "save"}:
+        changes = {
+            "active": (assignments.PROGRESS, assignments.ACTIVE), "ready": (assignments.PROGRESS, assignments.READY),
+            "save": (assignments.COMMENT, choice.text),
+        }
+        task = assignments.change(client, user_id, row_id, *changes[operation])
+        return *assignment_detail(task, True, "Сохранено в ДИТейбле."), ""
+
+    viewer, tasks = assignments.load(client, user_id)
+    if operation == "dashboard":
+        if not assignments.dashboard_ready():
+            return "Дашборд поручений пока не подключён.", [nav_buttons("assignments")], ""
+        launch = MiniAppLaunch(okr_data.mini_app_username(), assignments.dashboard_launch(user_id, TOKEN, tasks))
+        return "Дашборд поручений. Ссылка действует 3 минуты.", [
+            [("📊 Открыть дашборд", launch)], [("🔄 Обновить ссылку", "assignments:dashboard")], nav_buttons("assignments"),
+        ], ""
+    if operation in {"task", "comment"}:
+        task = next((record for record in tasks if record.id == row_id), None)
+        if task is None:
+            raise PermissionError("Assignment outside viewer scope")
+        editable = viewer.can_edit(task)
+        if operation == "comment" and editable and task.state == assignments.ACTIVE:
+            return "Отправь комментарий одним сообщением.", [nav_buttons(f"assignments:task:{task.id}")], task.id
+        return *assignment_detail(task, editable), ""
+    page = int(row_id) if operation == "page" and re.fullmatch(r"[0-9]{1,6}", row_id) else 0
+    return *assignment_list(tasks, page), ""
+
+
+def assignment_worker() -> None:
+    while True:
+        target, sess, choice = assignment_queue.get()
+        try:
+            if sess.assignment_request is not choice or not is_allowed(target):
+                continue
+            try:
+                message, rows, comment_id = assignment_response(
+                    ditable.Ditable(assignments.configured_token()), normalize_user_id(target["user_id"]), choice,
+                )
+            except PermissionError:
+                message, rows, comment_id = "Поручение недоступно или MAX ID не привязан в базе поручений.", [nav_buttons("assignments")], ""
+            except Exception as error:
+                print(f"Assignments error: {type(error).__name__}", file=sys.stderr)
+                message, rows, comment_id = "Не удалось получить или сохранить поручение. Попробуй позже.", [nav_buttons("assignments")], ""
+            with menu_lock:
+                if sess.assignment_request is choice and is_allowed(target):
+                    sess.assignment_comment = comment_id
+                    safe_show_menu(target, message, rows)
+        finally:
+            if sess.assignment_request is choice:
+                sess.assignment_request = None
+            assignment_queue.task_done()
 
 
 def show_inspector_periods(target: dict, kind: str, year: int) -> None:
@@ -1772,6 +1880,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if handle_employee_registry(target, sess, text, payload, callback_id):
         sess.poll_draft = None
         sess.inspector_request = None
+        sess.assignment_request = None
+        sess.assignment_comment = ""
         if sess.step in {"pdf_extract", "pdf_compress", "pdf_merge", "case_lookup"}:
             sess.step = ""
             sess.pdf_document = None
@@ -1833,9 +1943,44 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.pdf_merge = None
         sess.case_lookup = None
         sess.case_choices.clear()
+        sess.assignment_request = None
+        sess.assignment_comment = ""
         handle_poll_menu(target, sess, poll_action, text)
         return
     sess.poll_draft = None
+
+    assignment_action = callback_id and (action == "assignments" or action.startswith("assignments:"))
+    assignment_input = sess.assignment_comment and not (payload or callback_id or text.startswith("/"))
+    if assignment_action or assignment_input:
+        if (target.get("chat_id") and not target.get("_private_chat")) or not target.get("user_id"):
+            send_text(target, "Поручения доступны в личном чате с ботом.")
+            return
+        if not assignments.configured_token():
+            show_menu(target, "База поручений пока не подключена.", main_buttons(target))
+            return
+        if assignment_input and not 0 < len(text) <= assignments.COMMENT_LIMIT:
+            send_text(target, f"Отправь комментарий до {assignments.COMMENT_LIMIT} символов.")
+            return
+        choice = AssignmentRequest(f"assignments:save:{sess.assignment_comment}" if assignment_input else action, text)
+        previous_comment = sess.assignment_comment
+        sess.assignment_comment = ""
+        sess.assignment_request = choice
+        try:
+            assignment_queue.put_nowait((target, sess, choice))
+        except queue.Full:
+            sess.assignment_request = None
+            sess.assignment_comment = previous_comment
+            send_text(target, "ДИТейбл занят. Попробуй ещё раз через минуту.")
+        else:
+            sess.step = ""
+            sess.consultation = None
+            sess.pdf_document = None
+            sess.pdf_merge = None
+            sess.case_lookup = None
+            sess.case_choices.clear()
+        return
+    sess.assignment_request = None
+    sess.assignment_comment = ""
 
     if sess.step in {"pdf_extract", "pdf_compress"}:
         if not (payload or callback_id or text.startswith("/")):
@@ -2055,6 +2200,8 @@ def main() -> int:
     threading.Thread(target=case_tracking_worker, daemon=True).start()
     for _ in range(2):
         threading.Thread(target=inspector_worker, daemon=True).start()
+    if assignments.configured_token():
+        threading.Thread(target=assignment_worker, daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if okr_data.TOKEN_FILE.is_file():
