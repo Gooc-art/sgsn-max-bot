@@ -1,0 +1,31 @@
+<nav id="exec-nav" class="wrap exec-nav" aria-label="Разделы мини-приложения" hidden>
+  <button type="button" id="exec-back" aria-current="page">ОКР</button>
+  <button type="button" id="exec-open">Контроль исполнения</button>
+</nav>
+<main id="exec-screen" class="wrap exec-screen" hidden>
+  <header class="exec-head">
+    <div><p class="exec-kicker">СГСН ЯНАО</p><h1 tabindex="-1" id="exec-title">Контроль исполнения</h1><p id="exec-fresh"></p></div>
+    <div class="exec-actions"><button type="button" id="exec-refresh">Обновить</button><button type="button" id="exec-export" hidden>Выгрузить CSV</button></div>
+  </header>
+  <p id="exec-status" role="status" aria-live="polite"></p>
+  <div id="exec-content" hidden>
+    <section aria-label="Сводка поручений" id="exec-kpis" class="exec-kpis"></section>
+    <section aria-labelledby="exec-areas-title">
+      <h2 id="exec-areas-title">Сводка по управлениям</h2>
+      <div id="exec-areas" class="exec-areas"></div>
+    </section>
+    <section aria-labelledby="exec-list-title">
+      <h2 id="exec-list-title">Поручения <span id="exec-count" aria-live="polite"></span></h2>
+      <div class="exec-filters">
+        <label>Управление<select id="exec-unit"></select></label>
+        <label>Исполнитель<select id="exec-employee"></select></label>
+        <label>Показатель<select id="exec-filter"></select></label>
+        <label>Срок с<input id="exec-from" type="date"></label>
+        <label>Срок по<input id="exec-to" type="date"></label>
+        <label>Поиск<input id="exec-search" type="search" placeholder="По названию поручения"></label>
+      </div>
+      <p id="exec-empty" hidden>По выбранным условиям поручений нет.</p>
+      <div class="exec-list" id="exec-list"></div>
+    </section>
+  </div>
+</main>

@@ -25,6 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import assignments
+import execution_board
 import case_search
 import case_tracking
 import ditable
@@ -1098,6 +1099,11 @@ def assignment_response(client: ditable.Ditable, user_id: str, choice: Assignmen
 
     viewer, tasks = assignments.load(client, user_id)
     if operation == "dashboard":
+        username = okr_data.mini_app_username()
+        if viewer.service_manager and username and execution_board.enabled():
+            return "Откройте раздел «Контроль исполнения».", [
+                [("📊 Открыть дашборд", MiniAppLaunch(username, "execution"))], nav_buttons("assignment_control"),
+            ], ""
         if not assignments.dashboard_ready():
             return "Дашборд поручений пока не подключён.", [nav_buttons("assignment_control")], ""
         launch = MiniAppLaunch(okr_data.mini_app_username(), assignments.dashboard_launch(user_id, TOKEN, tasks))
@@ -1974,7 +1980,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         if not assignments.configured_token():
             show_menu(target, "База поручений пока не подключена.", assignment_control_buttons())
             return
-        if action == "assignments:dashboard" and not assignments.dashboard_ready():
+        if action == "assignments:dashboard" and not (assignments.dashboard_ready() or execution_board.enabled()):
             show_menu(target, "Дашборд поручений пока не подключён.", assignment_control_buttons())
             return
         if assignment_input and not 0 < len(text) <= assignments.COMMENT_LIMIT:
@@ -2221,6 +2227,10 @@ def main() -> int:
         threading.Thread(target=inspector_worker, daemon=True).start()
     if assignments.configured_token():
         threading.Thread(target=assignment_worker, daemon=True).start()
+    if execution_board.enabled():
+        threading.Thread(target=execution_board.publish_forever, args=(
+            lambda: load_allowed_users() | {normalize_user_id(uid) for uid in ACCESS_ADMIN_USER_IDS},
+        ), daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if okr_data.TOKEN_FILE.is_file():
