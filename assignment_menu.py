@@ -67,8 +67,12 @@ def task_list(data: reports.Overview, category: str, page: int) -> Response:
     until = (day + timedelta(days=6)).isoformat()
     items = []
     for task in data.tasks.values():
-        linked = data.by_task[task.id]
+        linked = data.visible_reports(task.id)
+        people = task.participants if data.viewer.can_review(task) or data.viewer.service_manager else (
+            (person,) if (person := task.participant(data.viewer.employee_id)) else ()
+        )
         dates = [task.due] + [r.due for r in linked if r.status in {a.WAITING, a.REVISION}]
+        dates += [p.due for p in people if p.status in {a.ACTIVE, a.REVISION}]
         due = min((d for d in dates if d), default="")
         if category == "archive":
             if task.state == a.ACTIVE:
@@ -106,8 +110,12 @@ def dashboard(data: reports.Overview) -> Response:
     day = reports.today()
     tasks = list(data.tasks.values())
     active = [t for t in tasks if t.state == a.ACTIVE]
-    current = [r for t in active for r in data.by_task[t.id]]
+    current = [r for t in active for r in data.visible_reports(t.id)]
     overdue = [r for r in current if r.kind == a.INTERIM and r.overdue(day)]
+    participants = [p for task in active for p in task.participants
+                    if data.viewer.can_review(task) or data.viewer.service_manager or p.employee_id == data.viewer.employee_id]
+    late_parts = sum(bool(person.due) and person.due < day.isoformat() and person.status in {a.ACTIVE, a.REVISION}
+                     for person in participants)
     heading = "Все доступные поручения" if data.viewer.manager or data.viewer.service_manager else "Мои поручения"
     lines = [
         f"📊 {heading} · {day:%d.%m.%Y}", "",
@@ -115,6 +123,7 @@ def dashboard(data: reports.Overview) -> Response:
         f"Закрыто — {sum(t.state == a.CLOSED for t in tasks)}", "",
         "Отчёты по активным поручениям",
         f"🔴 Просрочено промежуточных — {len(overdue)}",
+        f"🔴 Просрочено личных сроков — {late_parts}",
         f"На проверке — {sum(r.status == a.PENDING for r in current)}",
         f"На доработке — {sum(r.status == a.REVISION for r in current)}",
     ]
@@ -124,9 +133,29 @@ def dashboard(data: reports.Overview) -> Response:
 
 def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
     task = data.task(task_id)
-    linked = data.by_task[task.id]
+    linked = data.visible_reports(task.id)
     active = task.state == a.ACTIVE
-    lines = [task.title[:300], f"Исполнитель — {task.employee[:150]}"]
+    lines = [task.title[:300]]
+    if task.participants:
+        lines += [task.mode or "Укажите порядок сдачи", "Участники"]
+        for person in task.participants[:10]:
+            label = f"{person.name[:60]} · {person.role} · {person.status}"
+            if person.employee_id == task.reporter and task.mode == a.SHARED:
+                label += " · сдаёт общий отчёт"
+            if person.due:
+                label += " · " + a.format_day(person.due)
+            lines.append(label)
+        if len(task.participants) > 10:
+            lines.append(f"Всего участников — {len(task.participants)}")
+        person = task.participant(data.viewer.employee_id)
+        if person:
+            lines.append(f"Ваша роль — {person.role}")
+            if person.responsibility:
+                lines.append(f"Что сделать — {person.responsibility[:400]}")
+            if person.comment:
+                lines.append(f"Ваш комментарий — {person.comment[:400]}")
+    else:
+        lines.append(f"Исполнитель — {task.employee[:150]}")
     if task.issued:
         lines.append(f"Поставлено {a.format_day(task.issued)}")
     status = task.state
@@ -136,7 +165,7 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
         status = "Требуется доработка"
     lines += [f"Срок исполнения — {a.format_day(task.due)}", f"Состояние — {status}"]
     if task.expected:
-        lines.append(f"\nОжидаемый результат\n{task.expected[:1500]}")
+        lines.append(f"\nОжидаемый результат\n{task.expected[:900 if task.participants else 1500]}")
     if task.comment:
         lines.append(f"\nКомментарий исполнителя\n{task.comment[:a.COMMENT_LIMIT]}")
     rows = []
@@ -144,9 +173,16 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
         for kind, action, title in [(a.INTERIM, "interim", "📝 Исполнить промежуточно"),
                                     (a.FINAL, "final", "✅ Исполнить поручение")]:
             try:
-                target = reports.submission_target(linked, kind)
-            except reports.WorkflowError:
+                target, _, scope = reports.describe_submission(data, task, kind)
+            except reports.WorkflowError as error:
+                if task.participant_conflict or task.mode == a.SHARED and not task.participant(task.reporter):
+                    lines.append(str(error))
+                    break
                 continue
+            if scope == reports.MATERIALS:
+                title = "📎 Передать материалы" if kind == a.FINAL else "📝 Сообщить о ходе работы"
+            elif scope == reports.SHARED:
+                title = "✅ Сдать общий отчёт" if kind == a.FINAL else "📝 Сдать общий промежуточный отчёт"
             if target and target.status == a.REVISION:
                 title = f"✏️ Доработать {kind.lower()} отчёт"
             rows.append([(title, f"assignments:{action}:{task.id}")])
@@ -166,7 +202,10 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
 def report_card(data: reports.Overview, report_id: str) -> Response:
     r = data.report(report_id)
     task = data.task(r.task_id)
-    lines = [task.title[:240], f"{r.kind} отчёт · {r.status}", f"Исполнитель — {task.employee[:120]}"]
+    submitter = next((p.name for p in task.participants if p.id == r.participant_id), task.employee)
+    lines = [task.title[:240], f"{r.kind} отчёт · {r.status}", f"Сдал(а) — {submitter[:120]}"]
+    if r.scope:
+        lines.append(r.scope)
     for title, day in [("Срок отчёта", r.due), ("Сдан", r.submitted)]:
         if day:
             lines.append(f"{title} — {a.format_day(day)}")
@@ -186,11 +225,11 @@ def report_card(data: reports.Overview, report_id: str) -> Response:
             rows.append([(f"📄 {str(item.get('name') or 'Документ')[:80]}", url)])
     if r.files:
         lines.append(f"Файлов в ДИТейбле — {len(r.files)}")
-    if task.state == a.ACTIVE and data.viewer.can_manage(task.unit, task.employee_id):
+    if task.state == a.ACTIVE and not task.participant_conflict and data.viewer.can_review(task):
         if r.status == a.PENDING and r.kind in {a.INTERIM, a.FINAL}:
             rows += [[("✅ Принять", f"assignments:accept:{r.id}:{r.version}")],
                      [("↩️ Вернуть на доработку", f"assignments:return:{r.id}:{r.version}")]]
-        elif r.kind == a.FINAL and r.status == a.ACCEPTED:
+        elif r.kind == a.FINAL and r.status == a.ACCEPTED and reports.ready_to_close(task, data.by_task[task.id]):
             rows.append([("✅ Закрыть поручение", f"assignments:accept:{r.id}:{r.version}")])
     return "\n".join(lines), [*rows, back(f"assignments:task:{task.id}")], ""
 
@@ -273,15 +312,15 @@ def response(client: ditable.Ditable, user_id: str, choice: Request, token: str)
         decision = a.ACCEPTED if op == "accept" else a.REVISION
         draft = reports.review(data, user_id, row_id, parts[3], decision)
         report = data.report(row_id)
-        effect = ("Итоговая приёмка закроет поручение." if report.kind == a.FINAL
-                  else "После приёмки поручение останется в работе.")
-        if report.kind == a.FINAL and any(
+        will_close = reports.ready_to_close(data.task(draft.task_id), data.by_task[draft.task_id], report.id)
+        effect = ("Приёмка закроет поручение." if will_close else "После приёмки поручение останется в работе.")
+        if will_close and any(
                 item.kind == a.INTERIM and item.status != a.ACCEPTED for item in data.by_task[draft.task_id]):
             effect += " Остались непринятые промежуточные отчёты. После закрытия редактировать их будет нельзя."
         return _preview(draft, data.task(draft.task_id).title[:240] + ("\n" + effect if op == "accept" else ""))
     if op in {"interim", "final"}:
         draft = reports.begin(data, user_id, row_id, a.INTERIM if op == "interim" else a.FINAL)
-        return _preview(draft, data.task(row_id).title[:240])
+        return _preview(draft, data.task(row_id).title[:240] + (f"\n{draft.scope}" if draft.scope else ""))
     if op == "comment":
         task = data.task(row_id)
         if not data.viewer.can_edit(task) or task.state != a.ACTIVE:

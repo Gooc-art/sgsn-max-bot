@@ -51,9 +51,10 @@ class AssignmentWorkflowTest(unittest.TestCase):
         self.client.append_linked_row.side_effect = self.append
         self.client.update_rows.side_effect = self.update
 
-    def append(self, table_name, values, field, target, row_id):
+    def append(self, table_name, values, field, target, row_id, *, additional_links=()):
         row = dict(values, _id=f"new{len(self.tables[table_name])}")
         row[field] = link(row_id)
+        row.update({name: link(target_id) for name, _, target_id in additional_links})
         self.tables[table_name].append(row)
         return row["_id"]
 
@@ -105,6 +106,69 @@ class AssignmentWorkflowTest(unittest.TestCase):
         self.assertNotIn("Исполнить", str(self.step("task:t1")[1]))
         with self.assertRaises(PermissionError):
             self.send("final", "Повтор")
+
+    def group_fixture(self, mode, second_role="Исполнитель"):
+        settings = patch.dict(os.environ, {"SGSN_ASSIGNMENTS_GROUPS_ENABLED": "1",
+                                           "SGSN_ASSIGNMENTS_REPORTER_TARGET": "employee"})
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.task[a.REPORT_MODE] = mode
+        self.tables[a.EMPLOYEES].append({"_id": "second", "ФИО": "Второй", a.MAX_ID: "21", "Управление": link("b")})
+        self.tables[a.PARTICIPANTS] = [
+            {"_id": "p1", "Поручение": link("t1"), "Сотрудник": link("person"), "Роль": "Исполнитель"},
+            {"_id": "p2", "Поручение": link("t1"), "Сотрудник": link("second"), "Роль": second_role},
+        ]
+        self.tables[a.REPORTS].clear()
+
+    def group_submit(self, user_id, value, action="final"):
+        draft = self.step(f"{action}:t1", user_id)[2]
+        preview = self.step("input", user_id, draft, value)[2]
+        self.step("confirm:" + preview.nonce, user_id, preview)
+        return self.tables[a.REPORTS][-1]
+
+    def test_group_one_task_in_each_list_and_accepts_all_equal_executors_before_closure(self):
+        self.group_fixture(a.INDIVIDUAL)
+        for user_id in ("20", "21"):
+            self.assertIn("· 1", self.step("mine", user_id)[0])
+        self.assertIn("пока нет", self.step("mine", "30")[0])
+        first = self.group_submit("20", "Первая часть")
+        self.assertEqual(first[reports.SCOPE], reports.PERSONAL)
+        self.assertEqual(first[reports.PARTICIPANT_LINK], link("p1"))
+        with self.assertRaises(PermissionError):
+            self.step("report:" + first["_id"], "21")
+        self.assertIn("остаётся в работе", self.decide(first["_id"], "accept"))
+        self.assertEqual(self.task["Состояние"], a.ACTIVE)
+        second = self.group_submit("21", "Вторая часть")
+        self.decide(second["_id"], "return", "Уточнить")
+        self.step("save:t1", "21", text="Готовлю уточнение")
+        self.assertEqual(self.tables[a.PARTICIPANTS][1][a.PARTICIPANT_COMMENT], "Готовлю уточнение")
+        self.group_submit("21", "Исправлено")
+        self.assertEqual(len(self.tables[a.REPORTS]), 2)
+        self.assertIn("закрыто", self.decide(second["_id"], "accept"))
+        self.assertEqual(self.task["Состояние"], a.CLOSED)
+
+    def test_group_shared_only_designated_executor_sends_the_common_report(self):
+        self.group_fixture(a.SHARED)
+        self.task[a.REPORTER] = link("person")
+        material = self.group_submit("21", "Вторая часть")
+        self.assertEqual(material[reports.SCOPE], reports.MATERIALS)
+        self.assertIn("Вторая часть", self.step("report:" + material["_id"], "20")[0])
+        self.assertIn("остаётся в работе", self.decide(material["_id"], "accept"))
+        shared = self.group_submit("20", "Итог")
+        self.assertEqual(shared[reports.SCOPE], reports.SHARED)
+        self.assertIn("Итог", self.step("report:" + shared["_id"], "21")[0])
+        self.assertIn("закрыто", self.decide(shared["_id"], "accept"))
+
+    def test_group_duplicate_or_unlinked_common_author_blocks_submission(self):
+        self.group_fixture(a.SHARED, a.COEXECUTOR)
+        self.task[a.REPORTER] = link("other")
+        with self.assertRaises(reports.WorkflowError):
+            self.step("final:t1", "21")
+        self.task[a.REPORTER] = link("person")
+        self.tables[a.PARTICIPANTS].append(dict(self.tables[a.PARTICIPANTS][0], _id="duplicate"))
+        with self.assertRaises(reports.WorkflowError):
+            self.step("final:t1")
+        self.client.append_linked_row.assert_not_called()
 
     def test_scheduled_report_deadline_and_task_deadline_are_distinct(self):
         self.assertIn("Срок поручения прошёл — 0", self.step("dashboard")[0])

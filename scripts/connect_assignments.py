@@ -21,6 +21,8 @@ import okr_data
 
 
 TOKEN_NAME = "SGSN_ASSIGNMENTS_DITABLE_API_TOKEN"
+GROUPS_ENABLED = "SGSN_ASSIGNMENTS_GROUPS_ENABLED"
+REPORTER_TARGET = "SGSN_ASSIGNMENTS_REPORTER_TARGET"
 ENV_FILE = okr_data.STATE_DIR / "assignments.env"
 TRANSFER_KEY = okr_data.STATE_DIR / "assignments-transfer.pem"
 TRANSFER_LIFETIME = 900
@@ -49,6 +51,15 @@ WORKFLOW_COLUMNS = {
         ]},
     },
     assignments.COMMENT: {"column_type": "long-text"},
+}
+GROUP_FIELDS = {
+    assignments.TASKS: {assignments.REPORT_MODE: "single-select", assignments.REPORTER: "link"},
+    assignments.REPORTS: {"Участник": "link", "Что сдаётся": "single-select"},
+    assignments.PARTICIPANTS: {
+        "Поручение": "link", "Сотрудник": "link", "Роль": "single-select", "Срок участника": "date",
+        assignments.PARTICIPANT_STATUS: "single-select", assignments.PARTICIPANT_COMMENT: "long-text",
+        "Что сделать": "long-text",
+    },
 }
 
 
@@ -92,7 +103,36 @@ def table_fields(client: ditable.Ditable) -> dict[str, dict[str, str]]:
     }
 
 
-def check_base(token: str) -> tuple[ditable.Ditable, set[str]]:
+def group_schema(client: ditable.Ditable, fields: dict[str, dict[str, str]]) -> str:
+    if assignments.PARTICIPANTS not in fields:
+        return ""
+    for table, expected in GROUP_FIELDS.items():
+        if not fields.get(table, {}).items() >= expected.items():
+            raise SetupError(f"The group columns are incomplete in «{table}».")
+    tables = {t["name"]: t for t in client.base_request("GET", "/metadata/")["metadata"]["tables"]}
+    def destination(table: str, column: str) -> str:
+        match = next(c for c in tables[table]["columns"] if c["name"] == column)
+        link = match.get("data") or {}
+        if link.get("is_multiple") or link.get("table_id") != tables[table]["_id"]:
+            raise SetupError(f"The single-row link «{table} / {column}» needs checking.")
+        return link.get("other_table_id", "")
+    for table, column, expected in [
+        (assignments.PARTICIPANTS, "Поручение", assignments.TASKS),
+        (assignments.PARTICIPANTS, "Сотрудник", assignments.EMPLOYEES),
+        (assignments.REPORTS, "Участник", assignments.PARTICIPANTS),
+        (assignments.REPORTS, "Поручение", assignments.TASKS),
+    ]:
+        if destination(table, column) != tables[expected]["_id"]:
+            raise SetupError(f"The link «{table} / {column}» points to a different table.")
+    reporter = destination(assignments.TASKS, assignments.REPORTER)
+    if reporter == tables[assignments.EMPLOYEES]["_id"]:
+        return "employee"
+    if reporter == tables[assignments.PARTICIPANTS]["_id"]:
+        return "participant"
+    raise SetupError("The common report author link points to a different table.")
+
+
+def check_base(token: str) -> tuple[ditable.Ditable, set[str], str]:
     client = ditable.Ditable(token)
     access = client.authenticate()
     if access.get("permission") in {"r", "read", "read-only"}:
@@ -120,6 +160,10 @@ def check_base(token: str) -> tuple[ditable.Ditable, set[str]]:
     staff = client.list_rows(assignments.EMPLOYEES)
     if not staff or not client.list_rows(assignments.UNITS):
         raise SetupError("The assignments base has an empty employee or department directory. Check the import.")
+    reporter_target = group_schema(client, tables)
+    if reporter_target:
+        client.list_rows(assignments.PARTICIPANTS)
+        print("::notice::The group assignments schema is accessible.")
     columns = tables[assignments.TASKS]
     for column, settings in WORKFLOW_COLUMNS.items():
         if column not in columns:
@@ -132,7 +176,7 @@ def check_base(token: str) -> tuple[ditable.Ditable, set[str]]:
         print("::notice::Added the missing workflow columns to the confirmed assignments base.")
     print(f"::notice::The employee table contains {len(staff)} rows.")
     print("::notice::The expected DiTable assignments schema and the employee table are accessible.")
-    return client, {row["_id"] for row in staff if assignments.text(row, assignments.MAX_ID)}
+    return client, {row["_id"] for row in staff if assignments.text(row, assignments.MAX_ID)}, reporter_target
 
 
 def verify_staff_readback(client: ditable.Ditable, already_linked: set[str]) -> None:
@@ -146,8 +190,11 @@ def verify_staff_readback(client: ditable.Ditable, already_linked: set[str]) -> 
         time.sleep(2)
 
 
-def active_token_matches(token: str) -> bool:
-    return hmac.compare_digest(service_environment().get(TOKEN_NAME, "").encode(), token.encode())
+def active_token_matches(token: str, reporter_target: str) -> bool:
+    env = service_environment()
+    return (hmac.compare_digest(env.get(TOKEN_NAME, "").encode(), token.encode())
+            and env.get(GROUPS_ENABLED, "0") == str(int(bool(reporter_target)))
+            and env.get(REPORTER_TARGET, "") == reporter_target)
 
 
 def probe(token: str) -> None:
@@ -182,19 +229,37 @@ def check_running() -> None:
     tables = table_fields(client)
     if any(not tables.get(name, {}).items() >= expected.items() for name, expected in FIELDS.items()):
         raise SetupError("The running bot's assignments base needs a schema check.")
-    for name in FIELDS:
+    reporter_target = group_schema(client, tables)
+    if not active_token_matches(token, reporter_target):
+        raise SetupError("The running bot's group settings do not match the assignments base.")
+    names = [*FIELDS, assignments.PARTICIPANTS] if reporter_target else list(FIELDS)
+    for name in names:
         client.list_rows(name)
-    print("::notice::The running bot can read all four assignments tables.")
+    print(f"::notice::The running bot can read all {len(names)} assignments tables.")
+    if reporter_target:
+        rows = client.list_rows(assignments.EMPLOYEES)
+        linked = {row["_id"]: assignments.text(row, assignments.MAX_ID) for row in rows}
+        active = {row["_id"] for row in client.list_rows(assignments.TASKS)
+                  if assignments.text(row, "Состояние") == assignments.ACTIVE and assignments.text(row, "Поручение")}
+        eligible = set()
+        for row in client.list_rows(assignments.PARTICIPANTS):
+            user_id = linked.get(assignments.one_link(row.get("Сотрудник")), "")
+            if (user_id and assignments.one_link(row.get("Поручение")) in active
+                    and assignments.text(row, "Роль") in assignments.ROLES
+                    and list(linked.values()).count(user_id) == 1):
+                eligible.add(user_id)
+        print(f"::notice::Active tasks have {len(eligible)} participants with a unique linked MAX ID.")
 
 
 def connect(token: str) -> None:
-    client, already_linked = check_base(token)
-    if active_token_matches(token):
+    client, already_linked, reporter_target = check_base(token)
+    if active_token_matches(token, reporter_target):
         print("::notice::The running BOTSGSN service already has the assignments base token.")
         verify_staff_readback(client, already_linked)
         return
     files = (
-        (ENV_FILE, f"{TOKEN_NAME}={token}\n".encode(), "assignments environment file"),
+        (ENV_FILE, (f"{TOKEN_NAME}={token}\n{GROUPS_ENABLED}={int(bool(reporter_target))}\n"
+                    f"{REPORTER_TARGET}={reporter_target}\n").encode(), "assignments environment file"),
         (DROP_IN, b"[Service]\nEnvironmentFile=%h/.config/sgsn-max-bot/assignments.env\n", "assignments systemd drop-in"),
     )
     previous = {path: previous_content(path, label) for path, _, label in files}
@@ -206,7 +271,7 @@ def connect(token: str) -> None:
         restart_bot()
         for _ in range(5):
             try:
-                if active_token_matches(token):
+                if active_token_matches(token, reporter_target):
                     print("::notice::The running BOTSGSN service loaded the DiTable assignments token.")
                     break
             except (OSError, SetupError):

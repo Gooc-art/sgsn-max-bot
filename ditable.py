@@ -178,24 +178,32 @@ class Ditable:
             raise LinkedRowUncertain(row_id)
 
     def append_linked_row(self, table_name: str, values: dict, link_column: str,
-                          other_table: str, other_row_id: str) -> str:
-        """Publish the supplied fields only after verifying the new row's sole link."""
-        if not isinstance(other_row_id, str) or not ROW_ID.fullmatch(other_row_id):
-            raise ValueError("Invalid linked row ID")
+                          other_table: str, other_row_id: str, *,
+                          additional_links: tuple[tuple[str, str, str], ...] = ()) -> str:
+        """Publish the supplied fields once each requested relation is verified."""
         tables = {t["name"]: t for t in self.base_request("GET", "/metadata/")["metadata"]["tables"]}
-        table, target = tables[table_name], tables[other_table]
+        table = tables[table_name]
         columns = {c["name"]: c for c in table["columns"]}
-        link = columns[link_column]
-        data = link.get("data") or {}
-        if (link["type"] != "link" or not data.get("link_id")
-                or data.get("table_id") != table["_id"] or data.get("other_table_id") != target["_id"]):
-            raise ValueError("The DITABLE link does not match the requested tables")
+        requested = ((link_column, other_table, other_row_id), *additional_links)
+        if len({name for name, _, _ in requested}) != len(requested):
+            raise ValueError("Duplicate link column")
+        relations = []
+        for name, target_name, target_row in requested:
+            if not isinstance(target_row, str) or not ROW_ID.fullmatch(target_row):
+                raise ValueError("Invalid linked row ID")
+            target, link = tables[target_name], columns[name]
+            data = link.get("data") or {}
+            if (link["type"] != "link" or not data.get("link_id")
+                    or data.get("table_id") != table["_id"] or data.get("other_table_id") != target["_id"]):
+                raise ValueError("The DITABLE link does not match the requested tables")
+            relations.append((link, target, target_row))
         if any(name not in columns or columns[name]["type"] == "link" for name in values):
             raise ValueError("Invalid DITABLE row fields")
         title = next((name for name in values if columns[name]["type"] == "text"), None)
         if not title:
             raise ValueError("A text column is required for the DITABLE draft")
-        self._read_row(other_table, other_row_id)
+        for _, target, target_row in relations:
+            self._read_row(target["name"], target_row)
 
         # SeaTable ignores {}. An empty text cell creates a blank draft even if
         # the append response is lost, without publishing an unassigned task.
@@ -207,24 +215,22 @@ class Ditable:
 
         def read_linked() -> dict:
             row = self._read_row(table_name, row_id)
-            links = _cell(row, link)
-            item = links[0] if isinstance(links, list) and len(links) == 1 else None
-            if (item.get("row_id") if isinstance(item, dict) else item) != other_row_id:
-                raise RuntimeError("DITABLE did not confirm the requested link")
+            for link, _, target_row in relations:
+                links = _cell(row, link)
+                item = links[0] if isinstance(links, list) and len(links) == 1 else None
+                if (item.get("row_id") if isinstance(item, dict) else item) != target_row:
+                    raise RuntimeError("DITABLE did not confirm the requested link")
             return row
 
         try:
-            if self.gateway:
-                relation = {
-                    "table_id": table["_id"], "other_table_id": target["_id"],
-                    "other_rows_ids_map": {row_id: [other_row_id]},
-                }
-            else:
-                relation = {
-                    "table_name": table_name, "other_table_name": other_table,
-                    "table_row_id": row_id, "other_table_row_id": other_row_id,
-                }
-            self.base_request("POST", "/links/", {"link_id": data["link_id"], **relation})
+            for link, target, target_row in relations:
+                if self.gateway:
+                    relation = {"table_id": table["_id"], "other_table_id": target["_id"],
+                                "other_rows_ids_map": {row_id: [target_row]}}
+                else:
+                    relation = {"table_name": table_name, "other_table_name": target["name"],
+                                "table_row_id": row_id, "other_table_row_id": target_row}
+                self.base_request("POST", "/links/", {"link_id": link["data"]["link_id"], **relation})
             read_linked()
         except Exception:
             self._discard_new_row(table_name, row_id)

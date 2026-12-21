@@ -22,6 +22,16 @@ UNITS = "Управления"
 EMPLOYEES = "Сотрудники"
 TASKS = "Поручения"
 REPORTS = "Отчёты"
+PARTICIPANTS = "Участники поручений"
+REPORT_MODE = "Порядок сдачи"
+REPORTER = "Кто сдаёт общий отчёт"
+INDIVIDUAL = "Каждый за свою часть"
+SHARED = "Один отчёт на всех"
+COEXECUTOR = "Соисполнитель"
+ROLES = {"Ответственный", "Исполнитель", COEXECUTOR}
+PARTICIPANT_STATUS = "Статус участника"
+PARTICIPANT_COMMENT = "Комментарий участника"
+DONE = "Выполнено"
 INTERIM = "Промежуточный"
 FINAL = "Итоговый"
 WAITING = "Ожидается"
@@ -44,6 +54,19 @@ UPDATE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
+class Participant:
+    id: str
+    employee_id: str
+    name: str
+    unit: str
+    role: str
+    due: str
+    status: str
+    responsibility: str
+    comment: str
+
+
+@dataclass(frozen=True)
 class Assignment:
     id: str
     title: str
@@ -56,6 +79,16 @@ class Assignment:
     state: str
     progress: str
     comment: str
+    participants: tuple[Participant, ...] = ()
+    mode: str = ""
+    reporter: str = ""
+    participant_conflict: bool = False
+
+    def participant(self, employee_id: str) -> Participant | None:
+        return next((person for person in self.participants if person.employee_id == employee_id), None)
+
+    def required_participants(self) -> tuple[Participant, ...]:
+        return tuple(person for person in self.participants if person.role in ROLES - {COEXECUTOR})
 
     def overdue(self, today: date) -> bool:
         return self.state == ACTIVE and bool(self.due) and self.due < today.isoformat()
@@ -70,7 +103,12 @@ class Viewer:
     name: str = ""
 
     def can_view(self, task: Assignment) -> bool:
-        return self.can_edit(task) or self.service_manager or self.can_manage(task.unit, task.employee_id)
+        return self.can_edit(task) or self.service_manager or self.can_review(task)
+
+    def can_review(self, task: Assignment) -> bool:
+        if task.participants:
+            return all(self.can_manage(person.unit, person.employee_id) for person in task.participants)
+        return self.can_manage(task.unit, task.employee_id)
 
     def can_manage(self, unit: str, employee_id: str) -> bool:
         if not employee_id or self.employee_id == employee_id:
@@ -81,11 +119,17 @@ class Viewer:
         )
 
     def can_edit(self, task: Assignment) -> bool:
+        if task.participants:
+            return task.participant(self.employee_id) is not None
         return task.employee_id == self.employee_id
 
 
 def configured_token() -> str:
     return os.environ.get("SGSN_ASSIGNMENTS_DITABLE_API_TOKEN", "").strip()
+
+
+def groups_enabled() -> bool:
+    return os.environ.get("SGSN_ASSIGNMENTS_GROUPS_ENABLED") == "1"
 
 
 def manager_roles(user_id: str) -> tuple[bool, bool]:
@@ -105,7 +149,7 @@ def one_link(value: object) -> str:
 
 def text(row: dict, field: str) -> str:
     value = row.get(field)
-    if field in {"Ожидаемый результат", COMMENT, "Результат", "Замечание"} and isinstance(value, dict):
+    if field in {"Ожидаемый результат", COMMENT, "Результат", "Замечание", "Что сделать", PARTICIPANT_COMMENT} and isinstance(value, dict):
         value = value.get("text")
     return value.strip() if isinstance(value, str) else ""
 
@@ -133,20 +177,50 @@ def load_directory(client: ditable.Ditable, user_id: str) -> tuple[Viewer, dict[
 
 def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment]]:
     viewer, staff, units = load_directory(client, user_id)
+    participants = defaultdict(dict)
+    conflict = set()
+    if groups_enabled():
+        for row in client.list_rows(PARTICIPANTS):
+            task_id = one_link(row.get("Поручение"))
+            if not task_id:
+                continue
+            employee_id = one_link(row.get("Сотрудник"))
+            role = text(row, "Роль")
+            if (employee_id not in staff or role not in ROLES or employee_id in participants[task_id]
+                    or not ROW_ID.fullmatch(row["_id"])):
+                conflict.add(task_id)
+                continue
+            owner = staff[employee_id]
+            participants[task_id][employee_id] = Participant(
+                row["_id"], employee_id, text(owner, "ФИО"), units.get(one_link(owner.get("Управление")), ""),
+                role, iso_day(row, "Срок участника"), text(row, PARTICIPANT_STATUS) or ACTIVE,
+                text(row, "Что сделать"), text(row, PARTICIPANT_COMMENT),
+            )
     visible = []
     for row in client.list_rows(TASKS):
         row_id = row["_id"]
         employee_id = one_link(row.get("Исполнитель"))
         state = text(row, "Состояние")
         title = text(row, "Поручение")
+        people = tuple(sorted(participants[row_id].values(), key=lambda p: (p.name.casefold(), p.id)))
+        mode = text(row, REPORT_MODE) if groups_enabled() else ""
+        invalid = row_id in conflict or bool(people and mode not in {INDIVIDUAL, SHARED})
+        if mode or people or row_id in conflict:
+            employee_id = ""
         if (not ROW_ID.fullmatch(row_id) or not title or state not in {ACTIVE, CLOSED, CANCELLED}
-                or employee_id not in staff):
+                or not people and employee_id not in staff and not mode and not invalid):
             continue
         owner = staff.get(employee_id, {})
+        reporter = one_link(row.get(REPORTER))
+        if os.environ.get("SGSN_ASSIGNMENTS_REPORTER_TARGET") == "participant":
+            reporter = next((person.employee_id for person in people if person.id == reporter), "")
         task = Assignment(
-            row_id, title, employee_id, text(owner, "ФИО"), units.get(one_link(owner.get("Управление")), ""),
+            row_id, title, employee_id, ", ".join(person.name for person in people) or text(owner, "ФИО"),
+            (people[0].unit if people and all(person.unit == people[0].unit for person in people) else
+             "Несколько подразделений" if people else units.get(one_link(owner.get("Управление")), "")),
             iso_day(row, "Дата постановки"), iso_day(row, "Срок исполнения"), text(row, "Ожидаемый результат"),
             state, text(row, PROGRESS) or ACTIVE, text(row, COMMENT),
+            people, mode, reporter, invalid,
         )
         if viewer.can_view(task):
             visible.append(task)
@@ -190,6 +264,12 @@ def change(client: ditable.Ditable, user_id: str, task_id: str, field: str, valu
         task = next((row for row in tasks if row.id == task_id), None)
         if task is None or not viewer.can_edit(task) or task.state != ACTIVE:
             raise PermissionError("Only the assignee may update an active assignment")
+        if task.participants:
+            if field != COMMENT or task.participant_conflict:
+                raise PermissionError
+            person = task.participant(viewer.employee_id)
+            client.update_rows(PARTICIPANTS, [{"row_id": person.id, "row": {PARTICIPANT_COMMENT: value}}])
+            return task
         attribute = "progress" if field == PROGRESS else "comment"
         if value != getattr(task, attribute):
             client.update_rows(TASKS, [{"row_id": task.id, "row": {field: value}}])
@@ -223,6 +303,10 @@ def dashboard_launch(user_id: str, bot_token: str, tasks: list[Assignment]) -> s
         row = asdict(task)
         row.pop("employee_id")
         row.pop("id")
+        row.pop("reporter")
+        row.pop("participant_conflict")
+        row["participants"] = [{key: person[key] for key in ("name", "unit", "role", "due", "status")}
+                               for person in row["participants"]]
         rows.append(row)
     okr_storage.put_snapshot(storage, {
         "type": "assignments", "updated_at": stamp.isoformat(timespec="seconds"),

@@ -148,11 +148,16 @@ function snapshotUrl(payload) {
 function renderAssignments(snapshot) {
   if (snapshot?.type !== "assignments" || !Array.isArray(snapshot.tasks)) throw new Error("Invalid assignments dashboard");
   const tasks = snapshot.tasks;
+  const people = task => Array.isArray(task.participants) && task.participants.length > 0
+    ? task.participants
+    : [{ name: task.employee, unit: task.unit }];
+  const personValue = (person, field) => field === "employee" ? person.name : person.unit;
   const field = name => get(`assignments-${name}`);
   const formFields = ["unit", "employee", "filter", "from", "to"];
   set("assignments-updated", `Обновлено ${dateTime.format(new Date(snapshot.updated_at))}`);
   for (const name of ["unit", "employee"]) {
-    const values = [...new Set(tasks.map(task => task[name]).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
+    const values = [...new Set(tasks.flatMap(task => people(task).map(person => personValue(person, name)))
+      .filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
     for (const value of values) {
       const option = document.createElement("option");
       option.value = value;
@@ -180,7 +185,7 @@ function renderAssignments(snapshot) {
     summary.append(badge);
     details.append(summary);
     const facts = [
-      ["Подразделение", task.unit], ["Исполнитель", task.employee], ["Срок", day(task.due)],
+      ["Подразделение", task.unit], ["Срок", day(task.due)], ["Порядок сдачи", task.mode],
       ["Поставлено", task.issued && day(task.issued)], ["Ожидаемый результат", task.expected], ["Комментарий", task.comment],
     ];
     for (const [label, value] of facts) {
@@ -191,12 +196,18 @@ function renderAssignments(snapshot) {
       row.append(caption, value);
       details.append(row);
     }
+    for (const person of people(task)) {
+      if (!person.name) continue;
+      const row = document.createElement("p");
+      row.textContent = [person.name, person.role, person.status, person.due && day(person.due)].filter(Boolean).join(" · ");
+      details.append(row);
+    }
     return details;
   }
   function update() {
     const [unit, employee, state, from, to] = formFields.map(name => field(name).value);
-    const selected = tasks.filter(task => (!unit || task.unit === unit)
-      && (!employee || task.employee === employee) && (!from || (task.due && task.due >= from))
+    const selected = tasks.filter(task => people(task).some(person => (!unit || person.unit === unit)
+      && (!employee || person.name === employee)) && (!from || (task.due && task.due >= from))
       && (!to || (task.due && task.due <= to)));
     for (const name of ["active", "overdue", "ready", "closed"]) {
       set(`assignments-${name}`, numbers.format(selected.filter(predicates[name]).length));
