@@ -1,0 +1,296 @@
+"""MAX buttons and private drafts for the assignment control section."""
+
+from __future__ import annotations
+
+import re
+import secrets
+from dataclasses import dataclass, replace
+from datetime import timedelta
+
+import assignment_creation as creation
+import assignment_files as files
+import assignment_reports as reports
+import assignments as a
+import ditable
+
+
+Pending = str | creation.Draft | reports.Draft
+Rows = list[list[tuple[str, str]]]
+Response = tuple[str, Rows, Pending]
+HOME = "assignment_control"
+PAGE_SIZE = 6
+FILTERS = {
+    "mine": "📌 Мои поручения", "team": "👥 Все доступные поручения",
+    "soon": "📅 Ближайшие сроки", "late": "🔴 Просрочено",
+    "pending": "🔎 На проверке", "revision": "↩️ На доработке", "archive": "🗂 Архив",
+}
+
+
+@dataclass(frozen=True)
+class Request:
+    action: str
+    text: str
+    pending: Pending = ""
+    attachments: tuple[dict, ...] = ()
+
+
+def back(action: str = HOME) -> list[tuple[str, str]]:
+    return [("⬅️ Назад", action), ("🏠 Главное меню", "main")]
+
+
+def control_buttons(user_id: str = "") -> Rows:
+    buttons = [[(FILTERS["mine"], "assignments")]]
+    if any(a.manager_roles(user_id)):
+        buttons += [[("➕ Дать поручение", creation.START)], [(FILTERS["team"], "assignments:team")]]
+    buttons += [
+        [(FILTERS["soon"], "assignments:soon"), (FILTERS["late"], "assignments:late")],
+        [(FILTERS["pending"], "assignments:pending"), (FILTERS["revision"], "assignments:revision")],
+        [(FILTERS["archive"], "assignments:archive")],
+        [("📊 Дашборд поручений", "assignments:dashboard")],
+        [("🏠 Главное меню", "main")],
+    ]
+    return buttons
+
+
+def _page(items: list, page: int, prefix: str, label) -> Rows:
+    last = max(0, (len(items) - 1) // PAGE_SIZE)
+    page = max(0, min(page, last))
+    rows = [[label(item)] for item in items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+    if last:
+        rows.append([(f"{arrow} {i + 1}/{last + 1}", f"{prefix}:{i}")
+                     for arrow, i in [("←", page - 1), ("→", page + 1)] if 0 <= i <= last])
+    return rows
+
+
+def task_list(data: reports.Overview, category: str, page: int) -> Response:
+    day = reports.today()
+    until = (day + timedelta(days=6)).isoformat()
+    items = []
+    for task in data.tasks.values():
+        linked = data.by_task[task.id]
+        dates = [task.due] + [r.due for r in linked if r.status in {a.WAITING, a.REVISION}]
+        due = min((d for d in dates if d), default="")
+        if category == "archive":
+            if task.state == a.ACTIVE:
+                continue
+        elif task.state != a.ACTIVE:
+            continue
+        elif category == "mine" and not data.viewer.can_edit(task):
+            continue
+        elif category == "late" and not (due and due < day.isoformat()):
+            continue
+        elif category == "soon":
+            due = min((d for d in dates if day.isoformat() <= d <= until), default="")
+            if not due:
+                continue
+        elif category == "pending" and not any(r.status == a.PENDING for r in linked):
+            continue
+        elif category == "revision" and not any(r.status == a.REVISION for r in linked):
+            continue
+        if category == "archive":
+            label = task.state
+        elif category in ("revision", "pending"):
+            label = task.employee if not data.viewer.can_edit(task) else "Отчёт"
+        else:
+            label = ("🔴 " if due and due < day.isoformat() else "") + a.format_day(due)
+            if due and due != task.due:
+                label += " · отчёт"
+        items.append((due or "9999", (f"{label} · {task.title}"[:95], f"assignments:task:{task.id}")))
+    items.sort(key=lambda i: i[0])
+    rows = _page(items, page, f"assignments:{category}", lambda i: i[1])
+    title = FILTERS[category] + (" · 7 дней" if category == "soon" else "")
+    return title + (f" · {len(items)}" if items else "\nЗдесь пока нет поручений."), [*rows, back()], ""
+
+
+def dashboard(data: reports.Overview) -> Response:
+    day = reports.today()
+    tasks = list(data.tasks.values())
+    active = [t for t in tasks if t.state == a.ACTIVE]
+    current = [r for t in active for r in data.by_task[t.id]]
+    overdue = [r for r in current if r.kind == a.INTERIM and r.overdue(day)]
+    heading = "Все доступные поручения" if data.viewer.manager or data.viewer.service_manager else "Мои поручения"
+    lines = [
+        f"📊 {heading} · {day:%d.%m.%Y}", "",
+        f"В работе — {len(active)}", f"🔴 Срок поручения прошёл — {sum(t.overdue(day) for t in active)}",
+        f"Закрыто — {sum(t.state == a.CLOSED for t in tasks)}", "",
+        "Отчёты по активным поручениям",
+        f"🔴 Просрочено промежуточных — {len(overdue)}",
+        f"На проверке — {sum(r.status == a.PENDING for r in current)}",
+        f"На доработке — {sum(r.status == a.REVISION for r in current)}",
+    ]
+    rows = [[(FILTERS[k], f"assignments:{k}")] for k in ("late", "pending", "revision")]
+    return "\n".join(lines), [*rows, [("🔄 Обновить", "assignments:dashboard")], back()], ""
+
+
+def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
+    task = data.task(task_id)
+    linked = data.by_task[task.id]
+    active = task.state == a.ACTIVE
+    lines = [task.title[:300], f"Исполнитель — {task.employee[:150]}"]
+    if task.issued:
+        lines.append(f"Поставлено {a.format_day(task.issued)}")
+    status = task.state
+    if active and any(r.status == a.PENDING for r in linked):
+        status = "Отчёт на проверке"
+    elif active and any(r.status == a.REVISION for r in linked):
+        status = "Требуется доработка"
+    lines += [f"Срок исполнения — {a.format_day(task.due)}", f"Состояние — {status}"]
+    if task.expected:
+        lines.append(f"\nОжидаемый результат\n{task.expected[:1500]}")
+    if task.comment:
+        lines.append(f"\nКомментарий исполнителя\n{task.comment[:a.COMMENT_LIMIT]}")
+    rows = []
+    if active and data.viewer.can_edit(task):
+        for kind, action, title in [(a.INTERIM, "interim", "📝 Исполнить промежуточно"),
+                                    (a.FINAL, "final", "✅ Исполнить поручение")]:
+            try:
+                target = reports.submission_target(linked, kind)
+            except reports.WorkflowError:
+                continue
+            if target and target.status == a.REVISION:
+                title = f"✏️ Доработать {kind.lower()} отчёт"
+            rows.append([(title, f"assignments:{action}:{task.id}")])
+        rows.append([("💬 Оставить комментарий", f"assignments:comment:{task.id}")])
+    if linked:
+        lines.append(f"\nОтчёты · {len(linked)}. Выберите отчёт для просмотра.")
+        def label(r: reports.Report):
+            prefix = "🔴 " if active and r.overdue(reports.today()) else ""
+            stamp = r.due if r.status in {a.REVISION, a.WAITING} else r.submitted
+            suffix = " · " + a.format_day(stamp) if stamp else ""
+            return (f"{prefix}{r.kind} · {r.status}{suffix}"[:95], f"assignments:report:{r.id}")
+        rows.extend(_page(linked, page, f"assignments:task:{task.id}", label))
+    rows.append(back("assignments" if data.viewer.can_edit(task) else "assignments:team"))
+    return "\n".join(lines), rows, ""
+
+
+def report_card(data: reports.Overview, report_id: str) -> Response:
+    r = data.report(report_id)
+    task = data.task(r.task_id)
+    lines = [task.title[:240], f"{r.kind} отчёт · {r.status}", f"Исполнитель — {task.employee[:120]}"]
+    for title, day in [("Срок отчёта", r.due), ("Сдан", r.submitted)]:
+        if day:
+            lines.append(f"{title} — {a.format_day(day)}")
+    if r.result:
+        lines.append("\n" + r.result[:a.COMMENT_LIMIT])
+    if r.reviewer:
+        lines.append(f"\nПроверил(а) {r.reviewer[:120]} · {a.format_day(r.decided)}")
+    if r.remark:
+        lines.append(f"Замечание — {r.remark[:a.COMMENT_LIMIT]}")
+    rows = []
+    if r.url:
+        rows.append([("📎 Открыть документ РСЭД", r.url)])
+    for item in r.files[-4:]:
+        url = item.get("url")
+        if (isinstance(url, str) and reports.document_url(url)
+                and url.startswith(ditable.ORIGIN + "/workspace/") and "/asset/" in url):
+            rows.append([(f"📄 {str(item.get('name') or 'Документ')[:80]}", url)])
+    if r.files:
+        lines.append(f"Файлов в ДИТейбле — {len(r.files)}")
+    if task.state == a.ACTIVE and data.viewer.can_manage(task.unit, task.employee_id):
+        if r.status == a.PENDING and r.kind in {a.INTERIM, a.FINAL}:
+            rows += [[("✅ Принять", f"assignments:accept:{r.id}:{r.version}")],
+                     [("↩️ Вернуть на доработку", f"assignments:return:{r.id}:{r.version}")]]
+        elif r.kind == a.FINAL and r.status == a.ACCEPTED:
+            rows.append([("✅ Закрыть поручение", f"assignments:accept:{r.id}:{r.version}")])
+    return "\n".join(lines), [*rows, back(f"assignments:task:{task.id}")], ""
+
+
+def _preview(draft: reports.Draft, notice: str = "") -> Response:
+    rows = []
+    if draft.action == a.ACCEPTED:
+        prompt, button = "Подтвердите приёмку.", "✅ Подтвердить"
+    elif draft.action == a.REVISION:
+        prompt, button = "Укажите причину возврата одним сообщением.", "↩️ Вернуть на доработку"
+    else:
+        prompt = f"{draft.action} отчёт. Опишите результат одним сообщением до {a.COMMENT_LIMIT} символов."
+        button = "📨 Отправить на проверку"
+    if draft.text or draft.action == a.ACCEPTED:
+        if draft.action in {a.INTERIM, a.FINAL}:
+            prompt = (f"{draft.action} отчёт\n\n{draft.text}\n\nМожно добавить ссылку РСЭД или один файл "
+                      "до 10 МБ (PDF, Word, Excel, PowerPoint, OpenDocument) отдельным сообщением.")
+            if draft.url:
+                prompt += "\nРСЭД — " + draft.url
+            if draft.file:
+                prompt += "\nФайл — " + files.validate(draft.file)
+        elif draft.action == a.REVISION:
+            prompt = "Причина возврата\n\n" + draft.text
+        rows.append([(button, f"assignments:confirm:{draft.nonce}")])
+    rows.append([("Отмена", f"assignments:task:{draft.task_id}")])
+    return (notice + "\n\n" if notice else "") + prompt, rows, draft
+
+
+def draft_step(client: ditable.Ditable, user_id: str, choice: Request, token: str) -> Response:
+    draft = choice.pending
+    if not isinstance(draft, reports.Draft) or draft.user_id != user_id:
+        raise PermissionError
+    if choice.action == f"assignments:confirm:{draft.nonce}":
+        try:
+            notice = reports.save(client, user_id, draft, token)
+        except files.FileError as error:
+            return _preview(replace(draft, file=None), str(error))
+        return notice, [[("📌 Открыть поручение", f"assignments:task:{draft.task_id}")], back()], ""
+    if choice.action != "assignments:input" or draft.action == a.ACCEPTED:
+        return _preview(draft, "Воспользуйтесь кнопкой подтверждения.")
+    text = choice.text.strip()
+    if choice.attachments:
+        if draft.action == a.REVISION or len(choice.attachments) != 1:
+            return _preview(draft, "Для отчёта можно приложить один документ.")
+        try:
+            files.validate(choice.attachments[0])
+        except files.FileError as error:
+            return _preview(draft, str(error))
+        draft = replace(draft, file=choice.attachments[0])
+    if text.startswith(("http://", "https://")) and draft.action != a.REVISION:
+        if not reports.document_url(text):
+            return _preview(draft, "Пришлите полную ссылку HTTPS без пробелов.")
+        draft = replace(draft, url=text)
+    elif text:
+        if len(text) > a.COMMENT_LIMIT:
+            return _preview(draft, f"Сократите сообщение до {a.COMMENT_LIMIT} символов.")
+        draft = replace(draft, text=text)
+    return _preview(replace(draft, nonce=secrets.token_hex(12)))
+
+
+def response(client: ditable.Ditable, user_id: str, choice: Request, token: str) -> Response:
+    parts = choice.action.split(":")
+    op = parts[1] if len(parts) > 1 else "mine"
+    row_id = parts[2] if len(parts) >= 3 else ""
+    if op == "new":
+        draft = choice.pending if isinstance(choice.pending, creation.Draft) else None
+        message, rows, next_draft = creation.response(client, user_id, choice.action, choice.text, draft)
+        return message, rows, next_draft or ""
+    if op in {"input", "confirm"}:
+        return draft_step(client, user_id, choice, token)
+    if op == "save":
+        a.change(client, user_id, row_id, a.COMMENT, choice.text)
+        return "Сохранено в ДИТейбле.", [[("Открыть поручение", f"assignments:task:{row_id}")], back()], ""
+    data = reports.overview(client, user_id)
+    if op == "dashboard":
+        return dashboard(data)
+    if op == "report":
+        return report_card(data, row_id)
+    if op in {"accept", "return"} and len(parts) == 4:
+        decision = a.ACCEPTED if op == "accept" else a.REVISION
+        draft = reports.review(data, user_id, row_id, parts[3], decision)
+        report = data.report(row_id)
+        effect = ("Итоговая приёмка закроет поручение." if report.kind == a.FINAL
+                  else "После приёмки поручение останется в работе.")
+        if report.kind == a.FINAL and any(
+                item.kind == a.INTERIM and item.status != a.ACCEPTED for item in data.by_task[draft.task_id]):
+            effect += " Остались непринятые промежуточные отчёты. После закрытия редактировать их будет нельзя."
+        return _preview(draft, data.task(draft.task_id).title[:240] + ("\n" + effect if op == "accept" else ""))
+    if op in {"interim", "final"}:
+        draft = reports.begin(data, user_id, row_id, a.INTERIM if op == "interim" else a.FINAL)
+        return _preview(draft, data.task(row_id).title[:240])
+    if op == "comment":
+        task = data.task(row_id)
+        if not data.viewer.can_edit(task) or task.state != a.ACTIVE:
+            raise PermissionError
+        return "Отправьте комментарий одним сообщением.", [back(f"assignments:task:{task.id}")], task.id
+    if op in {"task", "ready", "active"}:
+        page = int(parts[3]) if len(parts) == 4 and re.fullmatch(r"[0-9]{1,6}", parts[3]) else 0
+        return detail(data, row_id, page)
+    if op == "page":
+        op = "mine"
+    page = int(row_id) if re.fullmatch(r"[0-9]{1,6}", row_id) else 0
+    return task_list(data, op if op in FILTERS else "mine", page)

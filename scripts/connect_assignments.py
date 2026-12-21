@@ -30,9 +30,15 @@ FIELDS = {
     assignments.EMPLOYEES: {"ФИО": "text", "Управление": "link", assignments.MAX_ID: "text"},
     assignments.TASKS: {
         "Поручение": "text", "Исполнитель": "link", "Состояние": "single-select",
+        "Дата постановки": "date", "Срок исполнения": "date", "Ожидаемый результат": "long-text",
         assignments.PROGRESS: "single-select", assignments.COMMENT: "long-text",
     },
-    "Отчёты": {"Поручение": "link", "Вид": "single-select"},
+    assignments.REPORTS: {
+        "Название": "text", "Поручение": "link", "Вид": "single-select",
+        "Срок отчёта": "date", "Дата сдачи": "date", "Результат": "long-text",
+        "Ссылка РСЭД": "url", "Файлы": "file", "Проверка": "single-select",
+        "Проверил": "text", "Дата решения": "date", "Замечание": "long-text",
+    },
 }
 WORKFLOW_COLUMNS = {
     assignments.PROGRESS: {
@@ -104,8 +110,16 @@ def check_base(token: str) -> tuple[ditable.Ditable, set[str]]:
             if current.get(column) != kind:
                 missing.append(f"«{name}» / «{column}» ({kind})")
     if missing:
+        # Never log identifiers, arbitrary table names or cell values in this public repository.
+        if not (tables.keys() & FIELDS.keys()):
+            signatures = [{"ФИО", "Управление"}, {"Поручение", "Исполнитель"}, {"Вид", "Проверка"}]
+            similar = sum(any(fields <= columns.keys() for columns in tables.values()) for fields in signatures)
+            print(f"::notice::The selected base contains {len(tables)} tables. "
+                  f"Matching employee, task or report column groups: {similar}/3.")
         raise SetupError("DiTable schema does not match the assignments template. Expected " + ", ".join(missing) + ".")
     staff = client.list_rows(assignments.EMPLOYEES)
+    if not staff or not client.list_rows(assignments.UNITS):
+        raise SetupError("The assignments base has an empty employee or department directory. Check the import.")
     columns = tables[assignments.TASKS]
     for column, settings in WORKFLOW_COLUMNS.items():
         if column not in columns:
@@ -134,6 +148,26 @@ def verify_staff_readback(client: ditable.Ditable, already_linked: set[str]) -> 
 
 def active_token_matches(token: str) -> bool:
     return hmac.compare_digest(service_environment().get(TOKEN_NAME, "").encode(), token.encode())
+
+
+def check_running() -> None:
+    env = service_environment()
+    token = env.get(TOKEN_NAME, "").strip()
+    if not token:
+        print("::notice::The running bot has no assignments base configured.")
+        return
+    print("::notice::The running bot has an assignments credential.")
+    configured = any(env.get(key, "").strip() for key in (
+        "SGSN_ASSIGNMENTS_MANAGER_IDS", "SGSN_ASSIGNMENTS_SERVICE_MANAGER_IDS",
+    ))
+    print(f"::notice::Assignment manager configuration present: {configured}.")
+    client = ditable.Ditable(token)
+    tables = table_fields(client)
+    if any(not tables.get(name, {}).items() >= expected.items() for name, expected in FIELDS.items()):
+        raise SetupError("The running bot's assignments base needs a schema check.")
+    for name in FIELDS:
+        client.list_rows(name)
+    print("::notice::The running bot can read all four assignments tables.")
 
 
 def connect(token: str) -> None:
@@ -185,6 +219,8 @@ if __name__ == "__main__":
     try:
         if os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_key":
             prepare_transfer()
+        elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_check":
+            check_running()
         else:
             token = os.environ.pop(TOKEN_NAME, "").strip()
             envelope = os.environ.pop("SGSN_ASSIGNMENTS_ENVELOPE", "")

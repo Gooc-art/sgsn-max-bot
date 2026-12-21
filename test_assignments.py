@@ -22,6 +22,7 @@ class AssignmentTest(unittest.TestCase):
         self.settings.start()
         self.addCleanup(self.settings.stop)
         self.rows = {
+            a.REPORTS: [],
             a.EMPLOYEES: [
                 {"_id": "manager", "ФИО": "Руководитель", "Управление": link("north"), "Идентификатор МАКС": "100"},
                 {"_id": "inspector", "ФИО": "Инспектор", "Управление": link("sub"), "Идентификатор МАКС": "101"},

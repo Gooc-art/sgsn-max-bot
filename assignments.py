@@ -21,6 +21,13 @@ import okr_storage
 UNITS = "Управления"
 EMPLOYEES = "Сотрудники"
 TASKS = "Поручения"
+REPORTS = "Отчёты"
+INTERIM = "Промежуточный"
+FINAL = "Итоговый"
+WAITING = "Ожидается"
+PENDING = "На проверке"
+REVISION = "На доработке"
+ACCEPTED = "Принят"
 ACTIVE = "В работе"
 CLOSED = "Закрыто"
 CANCELLED = "Отменено"
@@ -60,12 +67,18 @@ class Viewer:
     unit: str
     manager: bool
     service_manager: bool
+    name: str = ""
 
     def can_view(self, task: Assignment) -> bool:
-        return (self.can_edit(task) or self.service_manager or (
+        return self.can_edit(task) or self.service_manager or self.can_manage(task.unit, task.employee_id)
+
+    def can_manage(self, unit: str, employee_id: str) -> bool:
+        if not employee_id or self.employee_id == employee_id:
+            return False
+        return self.service_manager or (
             self.manager and bool(self.unit)
-            and (task.unit == self.unit or task.unit.startswith(self.unit + " / "))
-        ))
+            and (unit == self.unit or unit.startswith(self.unit + " / "))
+        )
 
     def can_edit(self, task: Assignment) -> bool:
         return task.employee_id == self.employee_id
@@ -73,6 +86,13 @@ class Viewer:
 
 def configured_token() -> str:
     return os.environ.get("SGSN_ASSIGNMENTS_DITABLE_API_TOKEN", "").strip()
+
+
+def manager_roles(user_id: str) -> tuple[bool, bool]:
+    return (
+        user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_MANAGER_IDS", "")),
+        user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_SERVICE_MANAGER_IDS", "")),
+    )
 
 
 def one_link(value: object) -> str:
@@ -85,7 +105,7 @@ def one_link(value: object) -> str:
 
 def text(row: dict, field: str) -> str:
     value = row.get(field)
-    if field in {"Ожидаемый результат", COMMENT} and isinstance(value, dict):
+    if field in {"Ожидаемый результат", COMMENT, "Результат", "Замечание"} and isinstance(value, dict):
         value = value.get("text")
     return value.strip() if isinstance(value, str) else ""
 
@@ -97,7 +117,7 @@ def iso_day(row: dict, field: str) -> str:
         return ""
 
 
-def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment]]:
+def load_directory(client: ditable.Ditable, user_id: str) -> tuple[Viewer, dict[str, dict], dict[str, str]]:
     staff = {row["_id"]: row for row in client.list_rows(EMPLOYEES)}
     identities = [row for row in staff.values() if text(row, MAX_ID) == user_id]
     if not re.fullmatch(r"[1-9][0-9]{0,18}", user_id) or len(identities) != 1:
@@ -106,16 +126,21 @@ def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment
     units = {row["_id"]: text(row, "Название") for row in client.list_rows(UNITS)}
     viewer = Viewer(
         employee["_id"], units.get(one_link(employee.get("Управление")), ""),
-        user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_MANAGER_IDS", "")),
-        user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_SERVICE_MANAGER_IDS", "")),
+        *manager_roles(user_id), text(employee, "ФИО"),
     )
+    return viewer, staff, units
+
+
+def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment]]:
+    viewer, staff, units = load_directory(client, user_id)
     visible = []
     for row in client.list_rows(TASKS):
         row_id = row["_id"]
         employee_id = one_link(row.get("Исполнитель"))
         state = text(row, "Состояние")
         title = text(row, "Поручение")
-        if not ROW_ID.fullmatch(row_id) or not title or state not in {ACTIVE, CLOSED, CANCELLED}:
+        if (not ROW_ID.fullmatch(row_id) or not title or state not in {ACTIVE, CLOSED, CANCELLED}
+                or employee_id not in staff):
             continue
         owner = staff.get(employee_id, {})
         task = Assignment(

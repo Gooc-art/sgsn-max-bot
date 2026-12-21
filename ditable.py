@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -17,6 +18,56 @@ TABLE_NAME = os.environ.get("SGSN_DITABLE_TABLE", "MAX ID сотрудников
 FIELDS = ("ФИО", "MAX ID", "Результат сверки")
 PAGE_SIZE = 100
 SYNC_INTERVAL_SECONDS = 60
+ROW_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
+
+
+class LinkedRowUncertain(RuntimeError):
+    """Publication or draft removal could not be verified. Check row_id before retrying."""
+
+    def __init__(self, row_id: str) -> None:
+        super().__init__("DITABLE could not confirm the final state of the new row")
+        self.row_id = row_id
+
+
+def _inserted_row_id(result: dict) -> str:
+    # Legacy returns the row itself. The gateway returns first_row and/or row_ids.
+    row = result.get("first_row", result)
+    row_id = row.get("_id") if isinstance(row, dict) else None
+    if "row_ids" in result:
+        ids = result["row_ids"]
+        if not isinstance(ids, list) or len(ids) != 1:
+            raise RuntimeError("DITABLE returned an ambiguous row list")
+        only_id = ids[0].get("_id") if isinstance(ids[0], dict) else ids[0]
+        if row_id is not None and row_id != only_id:
+            raise RuntimeError("DITABLE returned conflicting row IDs")
+        row_id = only_id
+    if result.get("inserted_row_count", 1) != 1 or not isinstance(row_id, str) or not ROW_ID.fullmatch(row_id):
+        raise RuntimeError("DITABLE did not identify one new row")
+    return row_id
+
+
+def _cell(row: dict, column: dict) -> object:
+    value = row.get(column["name"], row.get(column["key"]))
+    if column["type"] == "long-text" and isinstance(value, dict):
+        return value.get("text")
+    if column["type"] == "date" and isinstance(value, str):
+        return value[:10]
+    if column["type"] == "single-select" and column["name"] not in row:
+        for option in (column.get("data") or {}).get("options", []):
+            if option["id"] == value:
+                return option["name"]
+    return value
+
+
+def _matches_cell(row: dict, column: dict, expected: object) -> bool:
+    actual = _cell(row, column)
+    if column["type"] == "file":
+        # DiTable may add upload_time, uid and other server metadata.
+        return (isinstance(actual, list) and isinstance(expected, list) and len(actual) == len(expected)
+                and all(isinstance(item, dict) and isinstance(stored, dict)
+                        and item["name"] == stored.get("name") and item["url"] == stored.get("url")
+                        for item, stored in zip(expected, actual)))
+    return actual == expected or (expected == "" and actual is None)
 
 
 def enabled() -> bool:
@@ -106,6 +157,90 @@ class Ditable:
         path = "/rows/" if self.gateway else "/batch-update-rows/"
         for start in range(0, len(updates), PAGE_SIZE):
             self.base_request("PUT", path, {"table_name": table_name, "updates": updates[start:start + PAGE_SIZE]})
+
+    def _read_row(self, table_name: str, row_id: str) -> dict:
+        query = urllib.parse.urlencode({
+            "table_name": table_name, "convert_keys" if self.gateway else "convert": "true",
+        })
+        row = self.base_request("GET", f"/rows/{row_id}/?{query}")
+        if row.get("_id") != row_id:
+            raise RuntimeError("DITABLE did not return the requested row")
+        return row
+
+    def _discard_new_row(self, table_name: str, row_id: str) -> None:
+        ids = {"row_ids": [row_id]} if self.gateway else {"row_id": row_id}
+        try:
+            deleted = self.base_request("DELETE", "/rows/", {"table_name": table_name, **ids})
+        except Exception as error:
+            raise LinkedRowUncertain(row_id) from error
+        confirmed = deleted["deleted_rows"] == 1 if "deleted_rows" in deleted else deleted.get("success") is True
+        if not confirmed:
+            raise LinkedRowUncertain(row_id)
+
+    def append_linked_row(self, table_name: str, values: dict, link_column: str,
+                          other_table: str, other_row_id: str) -> str:
+        """Publish the supplied fields only after verifying the new row's sole link."""
+        if not isinstance(other_row_id, str) or not ROW_ID.fullmatch(other_row_id):
+            raise ValueError("Invalid linked row ID")
+        tables = {t["name"]: t for t in self.base_request("GET", "/metadata/")["metadata"]["tables"]}
+        table, target = tables[table_name], tables[other_table]
+        columns = {c["name"]: c for c in table["columns"]}
+        link = columns[link_column]
+        data = link.get("data") or {}
+        if (link["type"] != "link" or not data.get("link_id")
+                or data.get("table_id") != table["_id"] or data.get("other_table_id") != target["_id"]):
+            raise ValueError("The DITABLE link does not match the requested tables")
+        if any(name not in columns or columns[name]["type"] == "link" for name in values):
+            raise ValueError("Invalid DITABLE row fields")
+        title = next((name for name in values if columns[name]["type"] == "text"), None)
+        if not title:
+            raise ValueError("A text column is required for the DITABLE draft")
+        self._read_row(other_table, other_row_id)
+
+        # SeaTable ignores {}. An empty text cell creates a blank draft even if
+        # the append response is lost, without publishing an unassigned task.
+        draft = {title: ""}
+        body = {"rows": [draft]} if self.gateway else {"row": draft}
+        row_id = _inserted_row_id(self.base_request("POST", "/rows/", {
+            "table_name": table_name, "apply_default": False, **body,
+        }))
+
+        def read_linked() -> dict:
+            row = self._read_row(table_name, row_id)
+            links = _cell(row, link)
+            item = links[0] if isinstance(links, list) and len(links) == 1 else None
+            if (item.get("row_id") if isinstance(item, dict) else item) != other_row_id:
+                raise RuntimeError("DITABLE did not confirm the requested link")
+            return row
+
+        try:
+            if self.gateway:
+                relation = {
+                    "table_id": table["_id"], "other_table_id": target["_id"],
+                    "other_rows_ids_map": {row_id: [other_row_id]},
+                }
+            else:
+                relation = {
+                    "table_name": table_name, "other_table_name": other_table,
+                    "table_row_id": row_id, "other_table_row_id": other_row_id,
+                }
+            self.base_request("POST", "/links/", {"link_id": data["link_id"], **relation})
+            read_linked()
+        except Exception:
+            self._discard_new_row(table_name, row_id)
+            raise
+
+        # A timeout during PUT can still mean the server applied the write.
+        # Never erase a submitted report or its attachments after this point.
+        try:
+            self.update_rows(table_name, [{"row_id": row_id, "row": values}])
+            saved = read_linked()
+            confirmed = all(_matches_cell(saved, columns[name], value) for name, value in values.items())
+        except Exception as error:
+            raise LinkedRowUncertain(row_id) from error
+        if not confirmed:
+            raise LinkedRowUncertain(row_id)
+        return row_id
 
     def sync(self, rows: list[list[str]]) -> None:
         table = self.ensure_table()

@@ -8,7 +8,7 @@ on:
       okr_action:
         description: Check or connect OKR, DiTable assignments and the MAX mini-app
         type: choice
-        options: [check, connect, menu_check, menu_key, menu_publish, assignments_connect, assignments_key]
+        options: [check, connect, menu_check, menu_key, menu_publish, assignments_connect, assignments_key, assignments_check]
         default: check
       assignments_envelope:
         description: One-time encrypted DiTable credential for BOTSGSN
@@ -77,8 +77,8 @@ jobs:
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           /usr/bin/python3 -B scripts/deploy_okr_menu.py "$SGSN_OKR_MENU_ACTION"
-      - name: Connect the DiTable assignments base
-        if: inputs.okr_action == 'assignments_connect' || inputs.okr_action == 'assignments_key'
+      - name: Configure or check the DiTable assignments base
+        if: inputs.okr_action == 'assignments_connect' || inputs.okr_action == 'assignments_key' || inputs.okr_action == 'assignments_check'
         env:
           SGSN_ASSIGNMENTS_ACTION: ${{ inputs.okr_action }}
           SGSN_ASSIGNMENTS_DITABLE_API_TOKEN: ${{ inputs.okr_action == 'assignments_connect' && secrets.SGSN_ASSIGNMENTS_DITABLE_API_TOKEN || '' }}
