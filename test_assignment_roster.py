@@ -41,7 +41,7 @@ class DirectRosterTest(unittest.TestCase):
         self.client.append_linked_row.side_effect = self.append
         self.client.add_staff_links_if_empty.side_effect = self.backfill
         self.client.base_request.return_value = {"metadata": {"tables": [
-            {"name": name, "columns": [{"name": column, "key": column} for column in columns]}
+            {"name": name, "columns": [{"name": column, "key": column, "type": "text"} for column in columns]}
             for name, columns in (
                 (a.TASKS, (*a.DIRECT_ROLES, a.DIRECT_SYNC, "Поручение", "Состояние", a.PUBLICATION, a.REPORT_MODE)),
                 (a.PARTICIPANTS, (a.EXCLUDED,)),
@@ -76,6 +76,15 @@ class DirectRosterTest(unittest.TestCase):
             _, tasks = a.load(self.client, uid)
             self.assertEqual([task.id for task in tasks], ["t1"])
             self.assertFalse(a.publication_error(tasks[0]))
+
+    def test_existing_unfilled_participant_does_not_block_the_new_roster(self):
+        self.rows[a.PARTICIPANTS].append({"_id": "p1", "Поручение": link("t1"), "Назначение": "Черновик"})
+        self.task["Исполнители"] = link("e1")
+        self.assertEqual(roster.synchronize(self.client), (1, 0))
+        old, selected = self.rows[a.PARTICIPANTS]
+        self.assertEqual(old[a.EXCLUDED], a.YES)
+        self.assertEqual(a.one_link(selected["Сотрудник"]), "e1")
+        self.assertFalse(a.publication_error(a.load(self.client, "10")[1][0]))
 
     def test_removal_revokes_access_immediately_and_preserves_existing_reports(self):
         self.task["Исполнители"] = link("e1", "e2")

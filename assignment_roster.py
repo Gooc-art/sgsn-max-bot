@@ -8,17 +8,17 @@ import assignments as a
 import ditable
 
 
-def _fields(client: ditable.Ditable) -> dict[str, dict[str, str]]:
+def _fields(client: ditable.Ditable) -> dict[str, dict[str, dict]]:
     metadata = client.base_request("GET", "/metadata/")["metadata"]["tables"]
-    return {t["name"]: {c["name"]: c["key"] for c in t["columns"]} for t in metadata}
+    return {t["name"]: {c["name"]: c for c in t["columns"]} for t in metadata}
 
 
-def _get_task(client: ditable.Ditable, task_id: str, keys: dict[str, str]) -> dict:
+def _get_task(client: ditable.Ditable, task_id: str, keys: dict[str, dict]) -> dict:
     row = client._read_row(a.TASKS, task_id)
-    return {**row, **{name: row.get(name, row.get(key)) for name, key in keys.items()}}
+    return {**row, **{name: ditable._cell(row, column) for name, column in keys.items()}}
 
 
-def _unchanged(client: ditable.Ditable, task_id: str, keys: dict[str, str], expected) -> dict:
+def _unchanged(client: ditable.Ditable, task_id: str, keys: dict[str, dict], expected) -> dict:
     row = _get_task(client, task_id, keys)
     if a.direct_roster(row) != expected or a.text(row, a.DIRECT_SYNC) == a.DIRECT_MIGRATING:
         raise ValueError("The assignment composition changed during synchronization")
@@ -26,7 +26,7 @@ def _unchanged(client: ditable.Ditable, task_id: str, keys: dict[str, str], expe
 
 
 def _backfill(client: ditable.Ditable, task: dict, people: list[dict], staff: dict[str, dict],
-              keys: dict[str, str]) -> bool:
+              keys: dict[str, dict]) -> bool:
     # Freeze old membership during a partially completed backfill. This can
     # resume safely after a timeout or restart.
     task_id = task["_id"]
@@ -69,17 +69,20 @@ def _backfill(client: ditable.Ditable, task: dict, people: list[dict], staff: di
 
 
 def _apply(client: ditable.Ditable, task: dict, people: list[dict], staff: dict[str, dict],
-           keys: dict[str, str]) -> int:
+           keys: dict[str, dict]) -> int:
     task_id = task["_id"]
     signature = a.direct_roster(task)
     _, wanted, invalid = signature
     if invalid or not wanted.keys() <= staff.keys():
         return 0
     by_employee = defaultdict(list)
+    unmatched = []
     for row in people:
         employee_id = a.one_link(row.get("Сотрудник"))
         if employee_id:
             by_employee[employee_id].append(row)
+        elif a.text(row, a.EXCLUDED) != a.YES:
+            unmatched.append(row)
 
     chosen = {}
     for employee_id in wanted:
@@ -89,7 +92,7 @@ def _apply(client: ditable.Ditable, task: dict, people: list[dict], staff: dict[
             return 0
         chosen[employee_id] = (usable or existing or [None])[0]
 
-    changes = []
+    changes = [{"row_id": row["_id"], "row": {a.EXCLUDED: a.YES}} for row in unmatched]
     additions = []
     for employee_id, role in wanted.items():
         row = chosen[employee_id]
@@ -135,7 +138,8 @@ def _apply(client: ditable.Ditable, task: dict, people: list[dict], staff: dict[
         client.update_rows(a.PARTICIPANTS, changes)
     if defaults:
         latest = _unchanged(client, task_id, keys, signature)
-        if a.text(latest, a.PUBLICATION) == a.PUBLISHED:
+        if (a.text(latest, a.PUBLICATION) == a.PUBLISHED and a.text(latest, "Поручение")
+                and a.iso_day(latest, "Срок исполнения")):
             updates = {name: value for name, value in defaults.items() if not a.text(latest, name)}
             if updates:
                 client.update_rows(a.TASKS, [{"row_id": task_id, "row": updates}])
