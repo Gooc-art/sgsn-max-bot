@@ -158,7 +158,9 @@ class AssignmentWorkflowTest(unittest.TestCase):
             team = self.step("new:role:executor", "50", second)[2]
             mode = self.step("new:team_done", "50", team)[2]
             reviewer = self.step("new:individual", "50", mode)[2]
-            draft = self.step("new:input", "50", reviewer, "10")[2]
+            _, choices, reviewer = self.step("new:input", "50", reviewer, "Руковод")
+            self.assertIn("Руководитель", repr(choices))
+            draft = self.step("new:reviewer:10", "50", reviewer)[2]
             for value in ("Проверить два объекта", "05.02.2027", "Два акта"):
                 draft = self.step("new:input", "50", draft, value)[2]
             draft = self.step("new:skip", "50", draft)[2]

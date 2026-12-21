@@ -53,6 +53,7 @@ class Draft:
     mode: str = ""
     reporter: str = ""
     reviewer: str = ""
+    reviewer_name: str = ""
 
 
 Response = tuple[str, list[list[tuple[str, str]]], Draft | None]
@@ -145,8 +146,7 @@ def _prompt(draft: Draft, notice: str = "") -> Response:
         message = "Кто из выбранных сотрудников сдаст общий отчёт?"
         rows.extend([[(person.name[:95], f"{START}:reporter:{person.id}")] for person, _ in draft.team])
     elif draft.step == "reviewer":
-        message = ("Укажите MAX ID проверяющего из числа уполномоченных руководителей. "
-                   "Проверяющий должен быть в справочнике сотрудников.")
+        message = "Напишите фамилию проверяющего. Можно указать известный MAX ID."
         if any(assignments.manager_roles(draft.user_id)):
             rows.append([("Я буду проверять", START + ":self_review")])
     elif draft.step == "title":
@@ -166,7 +166,8 @@ def _prompt(draft: Draft, notice: str = "") -> Response:
         people = "\n".join(f"{person.name} — {role}" + (" · сдаёт общий отчёт" if draft.reporter == person.id else "")
                            for person, role in draft.team)
         names = people + "\n" + draft.mode if draft.group else "Исполнитель — " + draft.employee.label
-        message = (f"Проверь поручение\n\n{draft.title}\n{names}\n"
+        review_line = f"Проверяющий — {draft.reviewer_name}\n" if draft.group else ""
+        message = (f"Проверь поручение\n\n{draft.title}\n{names}\n{review_line}"
                    f"Срок исполнения — {draft.due:%d.%m.%Y}\nПромежуточный отчёт — {interim}\n\n"
                    f"Ожидаемый результат\n{draft.expected}")
         rows.append([("📨 Опубликовать" if draft.group else "✅ Создать поручение",
@@ -174,18 +175,37 @@ def _prompt(draft: Draft, notice: str = "") -> Response:
     return (notice + "\n\n" if notice else "") + message, [*rows, NAV], draft
 
 
-def _reviewer_valid(client: ditable.Ditable, draft: Draft) -> bool:
-    if not re.fullmatch(r"[1-9][0-9]{0,18}", draft.reviewer) or not any(assignments.manager_roles(draft.reviewer)):
-        return False
-    rows = [row for row in client.list_rows(assignments.EMPLOYEES)
-            if assignments.text(row, assignments.MAX_ID) == draft.reviewer]
-    return len(rows) == 1 and all(person.id != rows[0]["_id"] for person, _ in draft.team)
+def _reviewers(client: ditable.Ditable, draft: Draft) -> dict[str, str]:
+    candidates = {}
+    seen = set()
+    members = {person.id for person, _ in draft.team}
+    for row in client.list_rows(assignments.EMPLOYEES):
+        uid = assignments.text(row, assignments.MAX_ID)
+        name = assignments.text(row, "ФИО")
+        if uid in seen:
+            candidates.pop(uid, None)
+            continue
+        seen.add(uid)
+        if (row["_id"] not in members and name and re.fullmatch(r"[1-9][0-9]{0,18}", uid)
+                and any(assignments.manager_roles(uid))):
+            candidates[uid] = name
+    return candidates
+
+
+def _reviewer_prompt(client: ditable.Ditable, draft: Draft, query: str = "") -> Response:
+    prompt, rows, draft = _prompt(draft)
+    review_rows = [[(name[:95], f"{START}:reviewer:{uid}")]
+                   for uid, name in sorted(_reviewers(client, draft).items(), key=lambda item: item[1].casefold())
+                   if _search_key(query) in _search_key(name)]
+    if query and not review_rows:
+        prompt = "Проверяющий с таким именем не найден. " + prompt
+    return prompt, [*review_rows[:6], *rows], draft
 
 
 def _save_group(client: ditable.Ditable, draft: Draft, today: date) -> Response:
     a = assignments
-    if not _reviewer_valid(client, draft):
-        return _prompt(replace(draft, step="reviewer"), "Проверьте MAX ID проверяющего.")
+    if _reviewers(client, draft).get(draft.reviewer) != draft.reviewer_name:
+        return _reviewer_prompt(client, replace(draft, step="reviewer"))
     try:
         task_id = client.append_linked_row(a.TASKS, {
             "Поручение": draft.title, "Дата постановки": today.isoformat(), "Срок исполнения": draft.due.isoformat(),
@@ -308,21 +328,26 @@ def response(client: ditable.Ditable, user_id: str, action: str, text: str, draf
         if action == START + ":individual":
             if all(role == assignments.COEXECUTOR for _, role in draft.team):
                 return _prompt(draft, "Добавьте хотя бы одного исполнителя или ответственного.")
-            return _prompt(replace(draft, step="reviewer", mode=assignments.INDIVIDUAL, reporter=""))
+            return _reviewer_prompt(client, replace(draft, step="reviewer", mode=assignments.INDIVIDUAL, reporter=""))
         if action == START + ":shared":
             return _prompt(replace(draft, step="reporter", mode=assignments.SHARED))
         return _prompt(draft)
     if draft.step == "reporter":
         person_id = action.removeprefix(START + ":reporter:")
         if any(person.id == person_id for person, _ in draft.team):
-            return _prompt(replace(draft, step="reviewer", reporter=person_id))
+            return _reviewer_prompt(client, replace(draft, step="reviewer", reporter=person_id))
         return _prompt(draft)
     if draft.step == "reviewer":
-        reviewer = user_id if action == START + ":self_review" else text if action == INPUT else ""
-        draft = replace(draft, reviewer=reviewer)
-        if _reviewer_valid(client, draft):
-            return _prompt(replace(draft, step="title"))
-        return _prompt(draft, "Проверьте MAX ID или выберите «Я буду проверять».")
+        if action == START + ":self_review":
+            reviewer = user_id
+        elif action.startswith(START + ":reviewer:"):
+            reviewer = action.removeprefix(START + ":reviewer:")
+        else:
+            reviewer = text if action == INPUT else ""
+        name = _reviewers(client, draft).get(reviewer)
+        if name:
+            return _prompt(replace(draft, step="title", reviewer=reviewer, reviewer_name=name))
+        return _reviewer_prompt(client, draft, text if action == INPUT else "")
     if draft.step == "confirm":
         if action.startswith(START + ":confirm:"):
             return _save(client, draft, action)
