@@ -34,6 +34,16 @@ FIELDS = {
     },
     "Отчёты": {"Поручение": "link", "Вид": "single-select"},
 }
+WORKFLOW_COLUMNS = {
+    assignments.PROGRESS: {
+        "column_type": "single-select",
+        "column_data": {"options": [
+            {"id": "100001", "name": assignments.ACTIVE, "color": "#D7E8FF", "textColor": "#212529"},
+            {"id": "100002", "name": assignments.READY, "color": "#FFEAB6", "textColor": "#212529"},
+        ]},
+    },
+    assignments.COMMENT: {"column_type": "long-text"},
+}
 
 
 def openssl(*args: str, data: bytes = b"") -> bytes:
@@ -69,19 +79,57 @@ def receive_transfer(envelope: str) -> str:
         raise SetupError("The encrypted assignments credential is invalid.") from None
 
 
-def check_base(token: str) -> None:
+def table_fields(client: ditable.Ditable) -> dict[str, dict[str, str]]:
+    return {
+        table["name"]: {column["name"]: column["type"] for column in table["columns"]}
+        for table in client.base_request("GET", "/metadata/")["metadata"]["tables"]
+    }
+
+
+def check_base(token: str) -> tuple[ditable.Ditable, set[str]]:
     client = ditable.Ditable(token)
     access = client.authenticate()
     if access.get("permission") in {"r", "read", "read-only"}:
         raise SetupError("The assignments base API token needs read and write access.")
-    tables = {
-        table["name"]: {column["name"]: column["type"] for column in table["columns"]}
-        for table in client.base_request("GET", "/metadata/")["metadata"]["tables"]
-    }
-    if any(not tables.get(name, {}).items() >= columns.items() for name, columns in FIELDS.items()):
-        raise SetupError("The API token does not point to the adapted assignments base.")
-    client.list_rows(assignments.EMPLOYEES)
+    tables = table_fields(client)
+    missing = []
+    for name, columns in FIELDS.items():
+        current = tables.get(name)
+        if current is None:
+            missing.append(f"table «{name}»")
+            continue
+        for column, kind in columns.items():
+            if name == assignments.TASKS and column in WORKFLOW_COLUMNS and column not in current:
+                continue
+            if current.get(column) != kind:
+                missing.append(f"«{name}» / «{column}» ({kind})")
+    if missing:
+        raise SetupError("DiTable schema does not match the assignments template. Expected " + ", ".join(missing) + ".")
+    staff = client.list_rows(assignments.EMPLOYEES)
+    columns = tables[assignments.TASKS]
+    for column, settings in WORKFLOW_COLUMNS.items():
+        if column not in columns:
+            client.base_request("POST", "/columns/", {
+                "table_name": assignments.TASKS, "column_name": column, **settings,
+            })
+    if any(column not in columns for column in WORKFLOW_COLUMNS):
+        if not table_fields(client)[assignments.TASKS].items() >= FIELDS[assignments.TASKS].items():
+            raise SetupError("DiTable did not confirm the workflow columns.")
+        print("::notice::Added the missing workflow columns to the confirmed assignments base.")
+    print(f"::notice::The employee table contains {len(staff)} rows.")
     print("::notice::The expected DiTable assignments schema and the employee table are accessible.")
+    return client, {row["_id"] for row in staff if assignments.text(row, assignments.MAX_ID)}
+
+
+def verify_staff_readback(client: ditable.Ditable, already_linked: set[str]) -> None:
+    for attempt in range(6):
+        rows = client.list_rows(assignments.EMPLOYEES)
+        linked = {row["_id"] for row in rows if assignments.text(row, assignments.MAX_ID)}
+        added = len(linked - already_linked)
+        if added or attempt == 5:
+            print(f"::notice::DiTable read-back found {len(linked)} linked employees, with {added} newly linked during setup.")
+            return
+        time.sleep(2)
 
 
 def active_token_matches(token: str) -> bool:
@@ -89,9 +137,10 @@ def active_token_matches(token: str) -> bool:
 
 
 def connect(token: str) -> None:
-    check_base(token)
+    client, already_linked = check_base(token)
     if active_token_matches(token):
         print("::notice::The running BOTSGSN service already has the assignments base token.")
+        verify_staff_readback(client, already_linked)
         return
     files = (
         (ENV_FILE, f"{TOKEN_NAME}={token}\n".encode(), "assignments environment file"),
@@ -108,11 +157,12 @@ def connect(token: str) -> None:
             try:
                 if active_token_matches(token):
                     print("::notice::The running BOTSGSN service loaded the DiTable assignments token.")
-                    return
+                    break
             except (OSError, SetupError):
                 pass
             time.sleep(1)
-        raise SetupError("The running BOTSGSN service did not load the new assignments settings.")
+        else:
+            raise SetupError("The running BOTSGSN service did not load the new assignments settings.")
     except Exception:
         for path in reversed(installed):
             try:
@@ -128,6 +178,7 @@ def connect(token: str) -> None:
             except subprocess.CalledProcessError:
                 print("::error::Failed to restart the bot after restoring its previous assignments settings.")
         raise
+    verify_staff_readback(client, already_linked)
 
 
 if __name__ == "__main__":
