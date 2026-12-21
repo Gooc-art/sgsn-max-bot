@@ -64,4 +64,22 @@ jobs:
           if len(ids)==1:
               with patch.object(okr_function,"read_private_object",read):
                   print("projected_reply_status",okr_function.execution_reply("execution",None,ids[0],int(time.time()),False)["statusCode"])
+          import assignments as a, ditable
+          for k in ("SGSN_ASSIGNMENTS_DITABLE_API_TOKEN","SGSN_ASSIGNMENTS_GROUPS_ENABLED","SGSN_ASSIGNMENTS_REPORTER_TARGET"):
+              if k in live: os.environ[k]=live[k]
+          client=ditable.Ditable(a.configured_token())
+          client.authenticate()
+          print("pinned_base",client.base_uuid==live.get("SGSN_ASSIGNMENTS_EXPECTED_BASE_UUID"))
+          staff={r["_id"]:r for r in client.list_rows(a.EMPLOYEES)}
+          units={r["_id"]:a.text(r,"Название") for r in client.list_rows(a.UNITS)}
+          tasks=client.list_rows(a.TASKS)
+          persons=client.list_rows(a.PARTICIPANTS)
+          named=[r for r in tasks if a.text(r,"Поручение")]
+          status=[r for r in named if a.text(r,"Состояние") in {a.ACTIVE,a.CLOSED,a.CANCELLED}]
+          participant_links=[r for r in persons if a.one_link(r.get("Поручение")) and a.one_link(r.get("Сотрудник")) in staff and a.text(r,"Роль") in a.ROLES]
+          print("inventory",{"rows":len(tasks),"titled":len(named),"with_tracking_status":len(status),
+              "with_mode":sum(bool(a.text(r,a.REPORT_MODE)) for r in status),
+              "with_legacy_executor":sum(a.one_link(r.get("Исполнитель")) in staff for r in status),
+              "participant_rows":len(persons),"valid_links":len(participant_links),
+              "visible":len(a.read_assignments(client,a.Viewer("","",False,True),staff,units))})
           PY
