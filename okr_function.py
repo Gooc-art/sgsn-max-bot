@@ -5,6 +5,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import time
 import urllib.request
 
@@ -48,6 +49,32 @@ def read_private_object(context, name, limit):
     return data
 
 
+EXECUTION_OBJECT = "execution/manager-dashboard.json"
+EXECUTION_MAX_AGE = 150
+
+
+def execution_reply(view, context, user_id, now, cors):
+    try:
+        private = json.loads(read_private_object(context, EXECUTION_OBJECT, MAX_SNAPSHOT_BYTES))
+        checked = private["checked_at"]
+        if private.get("schema") != 1 or type(checked) is not int or not -15 <= now - checked <= EXECUTION_MAX_AGE:
+            return reply(503, cors=cors)
+        viewers = private["viewers"]
+        if (not isinstance(viewers, list)
+                or not all(isinstance(uid, str) and re.fullmatch(r"[1-9][0-9]{0,18}", uid) for uid in viewers)):
+            return reply(503, cors=cors)
+        if user_id not in viewers:
+            return reply(403, cors=cors)
+        board = private["dashboard"]
+        if (board.get("type") != "execution" or not isinstance(board.get("tasks"), list)
+                or not isinstance(board.get("units"), list)):
+            return reply(503, cors=cors)
+        payload = {"allowed": True} if view == "execution_access" else board
+        return reply(200, json.dumps(payload, ensure_ascii=False), cors)
+    except Exception:
+        return reply(503, cors=cors)
+
+
 def handler(event, context):
     headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items()}
     origin = headers.get("origin")
@@ -84,6 +111,10 @@ def handler(event, context):
         return reply(401, cors=cors)
     if user_id is None:
         return reply(401, cors=cors)
+    query = event.get("queryStringParameters") or {}
+    view = query.get("view") if isinstance(query, dict) else None
+    if view in ("execution", "execution_access"):
+        return execution_reply(view, context, user_id, now, cors)
     try:
         policy = json.loads(read_private_object(context, VIEWERS_OBJECT, VIEWERS_MAX_BYTES))
         if type(policy["updated_at"]) is not int or not -60 <= now - policy["updated_at"] <= VIEWERS_MAX_AGE:

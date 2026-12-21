@@ -28,6 +28,7 @@ import assignment_creation
 import assignment_menu
 import assignment_reports
 import assignments
+import execution_board
 from assignment_menu import Request as AssignmentRequest, control_buttons as assignment_control_buttons
 import case_search
 import case_tracking
@@ -1041,6 +1042,15 @@ def inspector_buttons() -> list[list[tuple[str, str]]]:
 
 def assignment_response(client: ditable.Ditable, user_id: str, choice: AssignmentRequest
                         ) -> tuple[str, KeyboardRows, assignment_menu.Pending]:
+    if choice.action == "assignments:dashboard" and execution_board.enabled():
+        _, service_manager = assignments.manager_roles(user_id)
+        if service_manager and (username := okr_data.mini_app_username()):
+            viewer, _, _ = assignments.load_directory(client, user_id)
+            if viewer.service_manager:
+                return "Откройте раздел «Контроль поручений».", [
+                    [("📊 Открыть дашборд", MiniAppLaunch(username, "execution"))],
+                    nav_buttons("assignment_control"),
+                ], ""
     if choice.action == "assignments:dashboard" and assignments.dashboard_ready():
         _, tasks = assignments.load(client, user_id)
         launch = MiniAppLaunch(okr_data.mini_app_username(), assignments.dashboard_launch(user_id, TOKEN, tasks))
@@ -2203,6 +2213,10 @@ def main() -> int:
     if assignments.configured_token():
         threading.Thread(target=assignment_worker, daemon=True).start()
         threading.Thread(target=assignment_registry_worker, daemon=True).start()
+        if execution_board.enabled():
+            threading.Thread(target=execution_board.publish_forever, args=(
+                lambda: load_allowed_users() | {normalize_user_id(uid) for uid in ACCESS_ADMIN_USER_IDS},
+            ), daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if okr_data.TOKEN_FILE.is_file():
