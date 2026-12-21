@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 import assignment_creation
 import assignment_menu
+import assignment_notices
 import assignment_reports
 import assignments
 import execution_dashboard
@@ -176,6 +177,7 @@ case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(m
 inspector_queue: queue.Queue[tuple[dict, Session, InspectorRequest]] = queue.Queue(maxsize=4)
 assignment_queue: queue.Queue[tuple[dict, Session, AssignmentRequest]] = queue.Queue(maxsize=12)
 assignment_registry_changed = threading.Event()
+assignment_notices_changed = threading.Event()
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("🪪 Получить ID", "employee_id")
 EMPLOYEE_CANCEL_BUTTONS = [[("❌ Отмена", "employee_cancel")]]
@@ -1060,6 +1062,10 @@ def run_assignment_request(target: dict, sess: Session, choice: AssignmentReques
         message, rows, pending = assignment_response(
             ditable.Ditable(assignments.configured_token()), normalize_user_id(target["user_id"]), choice,
         )
+        if not pending and choice.action.startswith((
+                "assignments:publish:", "assignments:confirm:", "assignments:new:confirm:",
+        )):
+            assignment_notices_changed.set()
     except PermissionError:
         message = "Проверьте доступ к поручению и привязку MAX ID в базе. Для регистрации нажмите «Получить ID»."
         rows = [[EMPLOYEE_ID_BUTTON], *rows]
@@ -1097,9 +1103,23 @@ def assignment_registry_worker() -> None:
             count = assignments.sync_employee_ids(client, employee_registry.registered_rows()[1:], admitted)
             if count:
                 print(f"Assignments: synchronized MAX IDs for {count} employees", file=sys.stderr)
+                assignment_notices_changed.set()
         except Exception as error:
             print(f"Assignments employee sync error: {type(error).__name__}", file=sys.stderr)
         assignment_registry_changed.wait(60)
+
+
+def assignment_notice_worker() -> None:
+    client = ditable.Ditable(assignments.configured_token())
+    assignment_notices.recover()
+    while True:
+        assignment_notices_changed.clear()
+        try:
+            admitted = load_allowed_users() | {normalize_user_id(uid) for uid in ACCESS_ADMIN_USER_IDS}
+            assignment_notices.deliver(client, admitted, is_allowed, send_text)
+        except Exception as error:
+            print(f"Assignments notices unavailable: {type(error).__name__}", file=sys.stderr)
+        assignment_notices_changed.wait(60)
 
 
 def show_inspector_periods(target: dict, kind: str, year: int) -> None:
@@ -1874,9 +1894,12 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.poll_draft = None
         request_access(target)
         return
-    if callback_id and source_message_id and not sess.menu_message_id:
+    notice_action = assignment_notices.open_action(payload) if callback_id else ""
+    if notice_action:
+        action = notice_action
+    if callback_id and source_message_id and not sess.menu_message_id and not notice_action:
         sess.menu_message_id = source_message_id
-    if callback_id and source_message_id and sess.menu_message_id and source_message_id != sess.menu_message_id:
+    if callback_id and source_message_id and sess.menu_message_id and source_message_id != sess.menu_message_id and not notice_action:
         safe_ack_callback(callback_id)
         return
     if callback_id:
@@ -2204,6 +2227,7 @@ def main() -> int:
     if assignments.configured_token():
         threading.Thread(target=assignment_worker, daemon=True).start()
         threading.Thread(target=assignment_registry_worker, daemon=True).start()
+        threading.Thread(target=assignment_notice_worker, daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if okr_data.TOKEN_FILE.is_file():

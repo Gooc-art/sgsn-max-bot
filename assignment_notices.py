@@ -1,0 +1,256 @@
+"""Private MAX notifications derived from published DiTable assignments."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+import urllib.error
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import assignment_reports as reports
+import assignments as a
+import ditable
+import employee_registry
+
+
+OPEN = re.compile(r"assignment_notice:(task|report):([A-Za-z0-9_-]{1,48})")
+OPEN_LIST = "assignment_notice:list"
+STATUS_LABELS = {
+    "pending": "Ожидает отправки", "sent": "MAX принял сообщение", "failed": "MAX отклонил сообщение",
+    "unknown": "Доставка не подтверждена", "blocked": "Нет доступа в MAX",
+}
+
+
+@dataclass(frozen=True)
+class Notice:
+    key: str
+    task_id: str
+    employee_id: str
+    text: str
+    action: str
+    button: str
+    revision: str = ""
+
+    def signature(self) -> str:
+        if self.key.startswith("digest:"):
+            return self.key
+        value = "\n".join((self.text, self.action, self.revision))
+        return hashlib.sha256(value.encode()).hexdigest()
+
+
+def open_action(payload: str) -> str:
+    if payload == OPEN_LIST:
+        return "assignments"
+    match = OPEN.fullmatch(payload)
+    return f"assignments:{match[1]}:{match[2]}" if match else ""
+
+
+def _schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS assignment_notices (
+        base TEXT NOT NULL, notice TEXT NOT NULL, employee TEXT NOT NULL, user_id TEXT NOT NULL,
+        signature TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL,
+        PRIMARY KEY(base, notice))""")
+
+
+def recover() -> None:
+    with employee_registry.database() as db:
+        _schema(db)
+        db.execute("UPDATE assignment_notices SET state='unknown' WHERE state='sending'")
+
+
+def claim(base: str, notice: Notice, user_id: str, now: int) -> tuple[bool, bool]:
+    """Claim the current change before sending it. No retry after an ambiguous send."""
+    signature = notice.signature()
+    with employee_registry.database() as db:
+        _schema(db)
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT user_id, signature, state, attempt FROM assignment_notices WHERE base=? AND notice=?",
+            (base, notice.key),
+        ).fetchone()
+        same_recipient = bool(row and row[0] == user_id)
+        same = same_recipient and row[1] == signature
+        if same and (row[2] != "pending" or row[3] > now):
+            return False, False
+        db.execute("""INSERT INTO assignment_notices VALUES (?, ?, ?, ?, ?, 'sending', ?)
+                      ON CONFLICT(base, notice) DO UPDATE SET employee=excluded.employee,
+                      user_id=excluded.user_id, signature=excluded.signature, state='sending', attempt=excluded.attempt""",
+                   (base, notice.key, notice.employee_id, user_id, signature, now))
+        return True, bool(same_recipient and row[2] == "sent")
+
+
+def complete(base: str, notice: Notice, state: str, next_attempt: int = 0) -> None:
+    with employee_registry.database() as db:
+        _schema(db)
+        db.execute("""UPDATE assignment_notices SET state=?, attempt=?
+                      WHERE base=? AND notice=? AND signature=? AND state='sending'""",
+                   (state, next_attempt, base, notice.key, notice.signature()))
+
+
+def recorded(base: str, prefix: str) -> list:
+    with employee_registry.database() as db:
+        _schema(db)
+        return db.execute(
+            "SELECT notice, employee, user_id, state FROM assignment_notices WHERE base=? AND notice LIKE ?",
+            (base, prefix + "%"),
+        ).fetchall()
+
+
+def delivery_label(base: str, task_id: str, employee_id: str, user_id: str) -> str:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", user_id):
+        return "MAX ID не привязан"
+    key = f"assignment:{task_id}:{employee_id}"
+    row = next((row for row in recorded(base, f"assignment:{task_id}:") if row[0] == key), None)
+    if row and row[2] == user_id:
+        return STATUS_LABELS.get(row[3], "Ожидает отправки")
+    return "Ожидает отправки"
+
+
+def _people(task: a.Assignment):
+    if task.participants:
+        return task.participants
+    if task.employee_id:
+        return (a.Participant("", task.employee_id, task.employee, task.unit,
+                              "Исполнитель", task.due, a.ACTIVE, "", ""),)
+    return ()
+
+
+def _assignment(task: a.Assignment, person: a.Participant) -> Notice:
+    title = f"Новое поручение\n{task.title[:250]}\nВаша роль — {person.role}"
+    if person.responsibility or task.expected:
+        title += "\nЧто сделать — " + (person.responsibility or task.expected)[:450]
+    due = person.due or task.due
+    title += "\nВаш срок — " + a.format_day(due)
+    if task.mode == a.SHARED:
+        title += "\nСдайте общий отчёт." if task.reporter == person.employee_id else "\nПередайте материалы по своей части."
+    return Notice(f"assignment:{task.id}:{person.employee_id}", task.id, person.employee_id,
+                  title, f"assignment_notice:task:{task.id}", "Открыть поручение")
+
+
+def _report_row(row: dict, task: a.Assignment):
+    report = reports.parse_report(row, task.id)
+    if task.participants:
+        person = next((p for p in task.participants if p.id == report.participant_id), None)
+        if not person or report.scope not in reports.SCOPES:
+            return None
+        return report, person.employee_id
+    if task.employee_id and not report.participant_id and not report.scope:
+        return report, task.employee_id
+    return None
+
+
+def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple[list[Notice], dict[str, str]]:
+    staff = {row["_id"]: row for row in client.list_rows(a.EMPLOYEES)}
+    units = {row["_id"]: a.text(row, "Название") for row in client.list_rows(a.UNITS)}
+    ids = {key: a.text(row, a.MAX_ID) for key, row in staff.items()}
+    duplicates = Counter(ids.values())
+    users = {key: value for key, value in ids.items()
+             if value in admitted and re.fullmatch(r"[1-9][0-9]{0,18}", value) and duplicates[value] == 1}
+    viewers = {key: a.make_viewer(staff[key], units, uid) for key, uid in users.items()}
+    tasks = {task.id: task for task in a.load_tasks(client, staff, units) if task.published}
+    active = {key: task for key, task in tasks.items() if task.state == a.ACTIVE and not a.publication_error(task)}
+    if not tasks:
+        return [], users
+
+    notices = []
+    waiting = defaultdict(list)
+    for row in client.list_rows(a.REPORTS):
+        task = tasks.get(a.one_link(row.get("Поручение")))
+        if not task or not a.ROW_ID.fullmatch(row["_id"]):
+            continue
+        parsed = _report_row(row, task)
+        if not parsed:
+            continue
+        report, author = parsed
+        waiting[(task.id, author)].append(report)
+        if report.status == a.PENDING and task.id in active:
+            eligible = sorted((viewer for viewer in viewers.values() if viewer.can_review(task)),
+                              key=lambda viewer: (viewer.service_manager, viewer.employee_id))
+            if task.reviewer:
+                eligible = [viewer for viewer in eligible if viewer.employee_id == task.reviewer]
+            for viewer in eligible if len(eligible) == 1 else ():
+                notices.append(Notice(
+                    f"review:{report.id}:{viewer.employee_id}", task.id, viewer.employee_id,
+                    f"Отчёт на проверке\n{task.title[:250]}\n{report.kind} отчёт",
+                    f"assignment_notice:report:{report.id}", "Проверить отчёт", report.version,
+                ))
+        elif report.status in {a.REVISION, a.ACCEPTED} and task.state in {a.ACTIVE, a.CLOSED}:
+            label = "Отчёт возвращён на доработку" if report.status == a.REVISION else "Отчёт принят"
+            note = f"\nЗамечание — {report.remark[:400]}" if report.status == a.REVISION and report.remark else ""
+            if task.state != a.CLOSED or report.status == a.REVISION:
+                notices.append(Notice(f"decision:{report.id}:{author}", task.id, author,
+                                      f"{label}\n{task.title[:250]}{note}",
+                                      f"assignment_notice:report:{report.id}", "Открыть отчёт", report.version))
+
+    # Additional notifications are derived only for people who received the original assignment.
+    previous = recorded(client.base_uuid, "assignment:")
+    recipients = defaultdict(dict)
+    for key, employee_id, user_id, state in previous:
+        _, task_id, _ = key.split(":")
+        if state == "sent" and users.get(employee_id) == user_id:
+            recipients[task_id][employee_id] = user_id
+
+    digest = defaultdict(list)
+    today = now.date()
+    digest_window = now.weekday() < 5 and 9 <= now.hour < 12
+    first = (today - timedelta(days=3 if today.weekday() == 0 else 1)).isoformat()
+    end = (today + timedelta(days=1)).isoformat()
+    for task in tasks.values():
+        members = {p.employee_id: p for p in _people(task)}
+        if task.id in active:
+            notices.extend(_assignment(task, person) for person in members.values())
+        for employee_id in recipients[task.id]:
+            if task.state == a.CANCELLED or employee_id not in members:
+                notices.append(Notice(f"removed:{task.id}:{employee_id}", task.id, employee_id,
+                                      "Назначение отменено.\n" + task.title[:250], OPEN_LIST, "Мои поручения"))
+            elif task.state == a.CLOSED:
+                notices.append(Notice(f"closed:{task.id}:{employee_id}", task.id, employee_id,
+                                      "Поручение закрыто.\n" + task.title[:250],
+                                      f"assignment_notice:task:{task.id}", "Открыть поручение"))
+        if digest_window and task.id in active:
+            for person in members.values():
+                reports_for_person = waiting[(task.id, person.employee_id)]
+                relevant = [r.due for r in reports_for_person
+                            if r.due and r.status in {a.WAITING, a.REVISION}]
+                if (person.status in {a.ACTIVE, a.REVISION}
+                        and not any(r.kind == a.FINAL and r.status in {a.PENDING, a.ACCEPTED}
+                                    for r in reports_for_person)):
+                    relevant.append(person.due or task.due)
+                deadlines = [due for due in relevant if first <= due <= end]
+                if deadlines:
+                    due = min(deadlines)
+                    label = "Просрочено" if due < today.isoformat() else "Срок"
+                    digest[person.employee_id].append(f"• {label} {a.format_day(due)} · {task.title[:100]}")
+    for person, lines in digest.items():
+        key = f"digest:{today.isoformat()}:{person}"
+        message = "\n".join(["Сроки поручений", *lines[:10]])
+        if len(lines) > 10:
+            message += f"\nЕщё поручений — {len(lines) - 10}"
+        notices.append(Notice(key, "", person, message, OPEN_LIST, "Мои поручения"))
+    return notices, users
+
+
+def deliver(client: ditable.Ditable, admitted: set[str], still_allowed, send, now: datetime | None = None) -> None:
+    notices, users = collect(client, admitted, now or datetime.now(a.TIMEZONE))
+    for notice in notices:
+        user_id = users.get(notice.employee_id)
+        if not user_id or not still_allowed({"user_id": user_id}):
+            continue
+        ok, changed = claim(client.base_uuid, notice, user_id, int(time.time()))
+        if not ok:
+            continue
+        text = notice.text.replace("Новое поручение", "Поручение изменилось", 1) if changed else notice.text
+        try:
+            response = send({"user_id": user_id}, text, [[(notice.button, notice.action)]])
+            state = "sent" if response.get("success") is not False and response.get("message") else "unknown"
+            complete(client.base_uuid, notice, state)
+        except urllib.error.HTTPError as error:
+            if error.code == 429:
+                complete(client.base_uuid, notice, "pending", int(time.time()) + 120)
+            else:
+                complete(client.base_uuid, notice, "failed" if 400 <= error.code < 500 else "unknown")
+        except Exception:
+            complete(client.base_uuid, notice, "unknown")

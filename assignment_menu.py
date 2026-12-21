@@ -9,6 +9,7 @@ from datetime import timedelta
 
 import assignment_creation as creation
 import assignment_files as files
+import assignment_notices as notices
 import assignment_reports as reports
 import assignments as a
 import ditable
@@ -71,9 +72,17 @@ def task_list(data: reports.Overview, category: str, page: int) -> Response:
         people = task.participants if data.viewer.can_review(task) or data.viewer.service_manager else (
             (person,) if (person := task.participant(data.viewer.employee_id)) else ()
         )
-        dates = [task.due] + [r.due for r in linked if r.status in {a.WAITING, a.REVISION}]
-        dates += [p.due for p in people if p.status in {a.ACTIVE, a.REVISION}]
-        due = min((d for d in dates if d), default="")
+        dates = [(r.due, "отчёт") for r in linked if r.due and r.status in {a.WAITING, a.REVISION}]
+        if data.viewer.can_edit(task):
+            own = task.participant(data.viewer.employee_id)
+            final_submitted = any(r.kind == a.FINAL and r.status in {a.PENDING, a.ACCEPTED}
+                                  and (not own or r.participant_id == own.id) for r in linked)
+            if not final_submitted:
+                dates.append(((own.due if own else "") or task.due, "личный срок" if own and own.due else ""))
+        else:
+            dates.append((task.due, ""))
+            dates.extend((p.due, "личный срок") for p in people if p.status in {a.ACTIVE, a.REVISION})
+        due, due_label = min(((d, label) for d, label in dates if d), default=("", ""))
         if category == "archive":
             if task.state == a.ACTIVE:
                 continue
@@ -84,7 +93,7 @@ def task_list(data: reports.Overview, category: str, page: int) -> Response:
         elif category == "late" and not (due and due < day.isoformat()):
             continue
         elif category == "soon":
-            due = min((d for d in dates if day.isoformat() <= d <= until), default="")
+            due, due_label = min(((d, label) for d, label in dates if day.isoformat() <= d <= until), default=("", ""))
             if not due:
                 continue
         elif category == "pending" and not any(r.status == a.PENDING for r in linked):
@@ -97,8 +106,8 @@ def task_list(data: reports.Overview, category: str, page: int) -> Response:
             label = task.employee if not data.viewer.can_edit(task) else "Отчёт"
         else:
             label = ("🔴 " if due and due < day.isoformat() else "") + a.format_day(due)
-            if due and due != task.due:
-                label += " · отчёт"
+            if due and due_label:
+                label += " · " + due_label
         items.append((due or "9999", (f"{label} · {task.title}"[:95], f"assignments:task:{task.id}")))
     items.sort(key=lambda i: i[0])
     rows = _page(items, page, f"assignments:{category}", lambda i: i[1])
@@ -136,6 +145,20 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
     linked = data.visible_reports(task.id)
     active = task.state == a.ACTIVE
     lines = [task.title[:300]]
+    if active and data.viewer.can_edit(task):
+        own = task.participant(data.viewer.employee_id)
+        current = [r for r in linked if not own or r.participant_id == own.id]
+        if any(r.status == a.REVISION for r in current):
+            next_action = "Доработайте отчёт"
+        elif any(r.kind == a.FINAL and r.status == a.PENDING for r in current):
+            next_action = "Отчёт на проверке"
+        elif any(r.kind == a.FINAL and r.status == a.ACCEPTED for r in current):
+            next_action = "Ваша часть принята"
+        elif task.mode == a.SHARED:
+            next_action = "Сдайте общий отчёт" if task.reporter == data.viewer.employee_id else "Передайте материалы по своей части"
+        else:
+            next_action = "Выполните поручение и сдайте отчёт"
+        lines += [f"Ваше действие — {next_action}", f"Ваш срок — {a.format_day((own.due if own else '') or task.due)}"]
     if task.participants:
         lines += [task.mode or "Укажите порядок сдачи", "Участники"]
         for person in task.participants[:10]:
@@ -163,12 +186,17 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
         status = "Отчёт на проверке"
     elif active and any(r.status == a.REVISION for r in linked):
         status = "Требуется доработка"
-    lines += [f"Срок исполнения — {a.format_day(task.due)}", f"Состояние — {status}"]
+    lines += [f"Общий срок — {a.format_day(task.due)}", f"Состояние — {status}"]
     if task.expected:
         lines.append(f"\nОжидаемый результат\n{task.expected[:900 if task.participants else 1500]}")
     if task.comment:
         lines.append(f"\nКомментарий исполнителя\n{task.comment[:a.COMMENT_LIMIT]}")
     rows = []
+    if active and data.viewer.can_review(task):
+        if not task.published:
+            rows.append([("📨 Опубликовать", f"assignments:publish:{task.id}")])
+        else:
+            rows.append([("📬 Доставка в MAX", f"assignments:delivery:{task.id}")])
     if active and data.viewer.can_edit(task):
         for kind, action, title in [(a.INTERIM, "interim", "📝 Исполнить промежуточно"),
                                     (a.FINAL, "final", "✅ Исполнить поручение")]:
@@ -304,6 +332,42 @@ def response(client: ditable.Ditable, user_id: str, choice: Request, token: str)
         a.change(client, user_id, row_id, a.COMMENT, choice.text)
         return "Сохранено в ДИТейбле.", [[("Открыть поручение", f"assignments:task:{row_id}")], back()], ""
     data = reports.overview(client, user_id)
+    if op == "publish":
+        with a.UPDATE_LOCK:
+            fresh = reports.overview(client, user_id)
+            task = fresh.task(row_id)
+            if not fresh.viewer.can_review(task) or task.state != a.ACTIVE:
+                raise PermissionError
+            if error := a.publication_error(task):
+                raise reports.WorkflowError(error)
+            if not task.published:
+                if len(parts) != 4 or parts[3] != "confirm":
+                    return "Опубликовать поручение и отправить участникам уведомления?", [
+                        [("📨 Подтвердить публикацию", f"assignments:publish:{task.id}:confirm")],
+                        back(f"assignments:task:{task.id}")], ""
+                client.update_rows(a.TASKS, [{"row_id": task.id, "row": {a.PUBLICATION: a.PUBLISHED}}])
+                if not reports.overview(client, user_id).task(task.id).published:
+                    raise ditable.LinkedRowUncertain(task.id)
+        return "Поручение опубликовано. Уведомления в очереди.", [
+            [("📬 Доставка в MAX", f"assignments:delivery:{task.id}")], back(f"assignments:task:{task.id}")], ""
+    if op == "delivery":
+        task = data.task(row_id)
+        if not data.viewer.can_review(task):
+            raise PermissionError
+        directory = {row["_id"]: row for row in client.list_rows(a.EMPLOYEES)}
+        people = task.participants
+        if not people and task.employee_id:
+            people = (a.Participant("", task.employee_id, task.employee, task.unit,
+                                    "Исполнитель", task.due, a.ACTIVE, "", ""),)
+        max_ids = [a.text(row, a.MAX_ID) for row in directory.values()]
+        lines = [task.title[:220], "Доставка в MAX"]
+        for person in people[:30]:
+            uid = a.text(directory.get(person.employee_id, {}), a.MAX_ID)
+            label = notices.delivery_label(client.base_uuid, task.id, person.employee_id, uid)
+            if uid and max_ids.count(uid) != 1:
+                label = "Проверьте дубликат MAX ID"
+            lines.append(f"{person.name[:60]} — {label}")
+        return "\n".join(lines), [[("🔄 Обновить", f"assignments:delivery:{task.id}")], back(f"assignments:task:{task.id}")], ""
     if op == "dashboard":
         return dashboard(data)
     if op == "report":

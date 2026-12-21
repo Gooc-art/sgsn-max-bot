@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import assignment_notices as n
+import assignment_reports as r
+import assignments as a
+import max_bot as bot
+
+
+def link(row):
+    return [{"row_id": row}]
+
+
+class AssignmentNoticesTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for setting in (
+            patch.object(n.employee_registry, "DATABASE", Path(temp.name) / "notices.db"),
+            patch.dict(os.environ, {"SGSN_ASSIGNMENTS_GROUPS_ENABLED": "1",
+                                    "SGSN_ASSIGNMENTS_REPORTER_TARGET": "employee",
+                                    "SGSN_ASSIGNMENTS_MANAGER_IDS": "30",
+                                    "SGSN_ASSIGNMENTS_SERVICE_MANAGER_IDS": ""}),
+        ):
+            setting.start()
+            self.addCleanup(setting.stop)
+        self.task = {"_id": "t1", "Поручение": "Проверка", "Срок исполнения": "2027-01-22",
+                     "Состояние": a.ACTIVE, a.REPORT_MODE: a.SHARED, a.REPORTER: link("e1")}
+        self.rows = {
+            a.EMPLOYEES: [
+                {"_id": "e1", "ФИО": "Один", a.MAX_ID: "10", "Управление": link("u")},
+                {"_id": "e2", "ФИО": "Два", a.MAX_ID: "20", "Управление": link("u")},
+                {"_id": "e3", "ФИО": "Проверяющий", a.MAX_ID: "30", "Управление": link("u")},
+            ],
+            a.UNITS: [{"_id": "u", "Название": "Первое"}],
+            a.TASKS: [self.task],
+            a.PARTICIPANTS: [
+                {"_id": "p1", "Поручение": link("t1"), "Сотрудник": link("e1"), "Роль": "Исполнитель"},
+                {"_id": "p2", "Поручение": link("t1"), "Сотрудник": link("e2"), "Роль": "Исполнитель"},
+            ],
+            a.REPORTS: [],
+        }
+        self.client = Mock(base_uuid="fixture")
+        self.client.list_rows.side_effect = self.rows.__getitem__
+        self.send = Mock(return_value={"message": {"body": {"mid": "m"}}})
+        self.allowed = {"10", "20", "30"}
+        self.now = datetime(2027, 1, 21, 14, tzinfo=a.TIMEZONE)
+
+    def send_all(self):
+        n.deliver(self.client, self.allowed, lambda target: target["user_id"] in self.allowed,
+                  self.send, self.now)
+
+    def test_explicit_publish_deduplicates_and_only_updates_changed_person(self):
+        self.send_all()
+        self.send.assert_not_called()
+        self.task[a.PUBLICATION] = a.PUBLISHED
+        self.send_all()
+        self.assertEqual(self.send.call_count, 2)
+        messages = {call.args[0]["user_id"]: call.args[1] for call in self.send.call_args_list}
+        self.assertIn("Сдайте общий отчёт", messages["10"])
+        self.assertIn("Передайте материалы", messages["20"])
+        n.recover()
+        self.send.reset_mock()
+        self.send_all()
+        self.send.assert_not_called()
+        self.rows[a.PARTICIPANTS][1]["Срок участника"] = "2027-01-23"
+        self.send_all()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], {"user_id": "20"})
+        self.assertIn("Поручение изменилось", self.send.call_args.args[1])
+        self.assertIn("23.01.2027", self.send.call_args.args[1])
+
+    def test_report_and_decision_are_routed_only_to_reviewer_and_author(self):
+        self.task[a.PUBLICATION] = a.PUBLISHED
+        self.task[a.REVIEWER] = "30"
+        self.send_all()
+        self.send.reset_mock()
+        report = {"_id": "r1", "Поручение": link("t1"), r.PARTICIPANT_LINK: link("p1"),
+                  r.SCOPE: r.SHARED, "Вид": a.FINAL, "Проверка": a.PENDING}
+        self.rows[a.REPORTS] = [report]
+        self.send_all()
+        self.assertEqual([x.args[0]["user_id"] for x in self.send.call_args_list], ["30"])
+        self.assertIn("assignment_notice:report:r1", repr(self.send.call_args))
+        self.send.reset_mock()
+        report.update({"Проверка": a.REVISION, "Замечание": {"text": "Исправьте дату"}})
+        self.send_all()
+        self.assertEqual([x.args[0]["user_id"] for x in self.send.call_args_list], ["10"])
+        self.assertIn("Исправьте дату", self.send.call_args.args[1])
+        self.send.reset_mock()
+        report["Проверка"] = a.ACCEPTED
+        self.task["Состояние"] = a.CLOSED
+        self.send_all()
+        self.assertEqual([x.args[0]["user_id"] for x in self.send.call_args_list], ["10", "20"])
+        self.assertTrue(all("Поручение закрыто" in x.args[1] for x in self.send.call_args_list))
+
+    def test_missing_or_revoked_id_and_incomplete_task_do_not_send(self):
+        self.task[a.PUBLICATION] = a.PUBLISHED
+        self.task.pop("Срок исполнения")
+        self.send_all()
+        self.send.assert_not_called()
+        self.task["Срок исполнения"] = "2027-01-22"
+        self.rows[a.EMPLOYEES][0][a.MAX_ID] = ""
+        self.allowed.remove("20")
+        self.send_all()
+        self.send.assert_not_called()
+        self.rows[a.EMPLOYEES][0][a.MAX_ID] = "10"
+        self.send_all()
+        self.assertEqual(self.send.call_count, 1)
+
+    def test_ambiguous_send_is_visible_and_not_automatically_repeated(self):
+        self.task[a.PUBLICATION] = a.PUBLISHED
+        self.send.side_effect = TimeoutError
+        self.send_all()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(n.delivery_label("fixture", "t1", "e1", "10"), "Доставка не подтверждена")
+        n.recover()
+        self.send_all()
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_morning_digest_is_sent_once_and_excludes_completed_parts(self):
+        self.task[a.PUBLICATION] = a.PUBLISHED
+        self.send_all()
+        self.send.reset_mock()
+        self.rows[a.PARTICIPANTS][0][a.PARTICIPANT_STATUS] = a.DONE
+        self.now = self.now.replace(hour=9)
+        self.send_all()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], {"user_id": "20"})
+        self.assertIn("Сроки поручений", self.send.call_args.args[1])
+        self.send.reset_mock()
+        self.send_all()
+        self.send.assert_not_called()
+
+    def test_notification_click_keeps_active_menu_and_still_requires_private_chat(self):
+        with (patch.dict(bot.sessions, {"10": bot.Session(menu_message_id="current")}, clear=True),
+              patch.object(bot, "is_allowed", return_value=True),
+              patch.object(bot, "handle_employee_registry", return_value=False),
+              patch.object(bot, "safe_ack_callback"), patch.object(bot, "send_text"),
+              patch.object(bot, "assignment_queue") as work,
+              patch.object(a, "configured_token", return_value="fixture")):
+            bot.handle({"user_id": 10}, "", "assignment_notice:task:t1", "notice-test", "old-notice")
+            self.assertEqual(work.put_nowait.call_args.args[0][2].action, "assignments:task:t1")
+            self.assertEqual(bot.sessions["10"].menu_message_id, "current")
+            work.reset_mock()
+            bot.handle({"user_id": 10, "chat_id": 99}, "", "assignment_notice:report:r1", "notice-group-test", "another")
+            work.put_nowait.assert_not_called()

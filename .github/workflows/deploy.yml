@@ -8,7 +8,7 @@ on:
       okr_action:
         description: Check or connect OKR, DiTable assignments and the MAX mini-app
         type: choice
-        options: [check, connect, menu_check, menu_key, menu_publish, assignments_connect, assignments_key, assignments_check, assignments_probe]
+        options: [check, connect, menu_check, menu_key, menu_publish, assignments_connect, assignments_key, assignments_check, assignments_probe, assignments_notices]
         default: check
       assignments_envelope:
         description: One-time encrypted DiTable credential for BOTSGSN

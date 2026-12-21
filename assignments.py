@@ -25,6 +25,9 @@ REPORTS = "Отчёты"
 PARTICIPANTS = "Участники поручений"
 REPORT_MODE = "Порядок сдачи"
 REPORTER = "Кто сдаёт общий отчёт"
+PUBLICATION = "Рассылка в MAX"
+PUBLISHED = "Опубликовать"
+REVIEWER = "MAX ID проверяющего"
 INDIVIDUAL = "Каждый за свою часть"
 SHARED = "Один отчёт на всех"
 COEXECUTOR = "Соисполнитель"
@@ -84,6 +87,9 @@ class Assignment:
     reporter: str = ""
     participant_conflict: bool = False
     title_source: str = "title"
+    published: bool = False
+    reviewer: str = ""
+    reviewer_invalid: bool = False
 
     def participant(self, employee_id: str) -> Participant | None:
         return next((person for person in self.participants if person.employee_id == employee_id), None)
@@ -107,6 +113,12 @@ class Viewer:
         return self.can_edit(task) or self.service_manager or self.can_review(task)
 
     def can_review(self, task: Assignment) -> bool:
+        if self.can_edit(task):
+            return False
+        if task.reviewer_invalid:
+            return False
+        if task.reviewer:
+            return self.service_manager or self.manager and self.employee_id == task.reviewer
         if task.participants:
             return all(self.can_manage(person.unit, person.employee_id) for person in task.participants)
         return self.can_manage(task.unit, task.employee_id)
@@ -167,13 +179,15 @@ def load_directory(client: ditable.Ditable, user_id: str) -> tuple[Viewer, dict[
     identities = [row for row in staff.values() if text(row, MAX_ID) == user_id]
     if not re.fullmatch(r"[1-9][0-9]{0,18}", user_id) or len(identities) != 1:
         raise PermissionError("MAX ID must identify exactly one employee in the assignments base")
-    employee = identities[0]
     units = {row["_id"]: text(row, "Название") for row in client.list_rows(UNITS)}
-    viewer = Viewer(
+    return make_viewer(identities[0], units, user_id), staff, units
+
+
+def make_viewer(employee: dict, units: dict[str, str], user_id: str) -> Viewer:
+    return Viewer(
         employee["_id"], units.get(one_link(employee.get("Управление")), ""),
         *manager_roles(user_id), text(employee, "ФИО"),
     )
-    return viewer, staff, units
 
 
 def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment]]:
@@ -183,6 +197,16 @@ def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment
 
 def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, dict], units: dict[str, str],
                      *, display_source_result: bool = False) -> list[Assignment]:
+    tasks = load_tasks(client, staff, units, display_source_result=display_source_result and viewer.service_manager)
+    return [task for task in tasks if viewer.can_view(task)]
+
+
+def load_tasks(client: ditable.Ditable, staff: dict[str, dict], units: dict[str, str],
+               *, display_source_result: bool = False) -> list[Assignment]:
+    by_max_id = defaultdict(list)
+    for employee_id, row in staff.items():
+        if text(row, MAX_ID):
+            by_max_id[text(row, MAX_ID)].append(employee_id)
     participants = defaultdict(dict)
     conflict = set()
     if groups_enabled():
@@ -221,7 +245,7 @@ def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, d
         # Only the read-only service dashboard may display an existing,
         # assigned row by its source result when its title cell is empty.
         # This does not mutate DiTable or enable any assignment actions.
-        if (not title and display_source_result and viewer.service_manager
+        if (not title and display_source_result
                 and expected and (people or employee_id in staff)):
             title = expected
             title_source = "expected"
@@ -231,6 +255,12 @@ def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, d
         reporter = one_link(row.get(REPORTER))
         if os.environ.get("SGSN_ASSIGNMENTS_REPORTER_TARGET") == "participant":
             reporter = next((person.employee_id for person in people if person.id == reporter), "")
+        reviewer_id = text(row, REVIEWER)
+        reviewer = by_max_id.get(reviewer_id, [])
+        reviewer_invalid = bool(reviewer_id and (
+            len(reviewer) != 1 or not any(manager_roles(reviewer_id))
+            or reviewer[0] == employee_id or any(p.employee_id == reviewer[0] for p in people)
+        ))
         task = Assignment(
             row_id, title, employee_id, ", ".join(person.name for person in people) or text(owner, "ФИО"),
             (people[0].unit if people and all(person.unit == people[0].unit for person in people) else
@@ -238,11 +268,26 @@ def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, d
             issued, due, expected,
             state, text(row, PROGRESS) or ACTIVE, text(row, COMMENT),
             people, mode, reporter, invalid, title_source,
+            published=text(row, PUBLICATION) == PUBLISHED,
+            reviewer=reviewer[0] if len(reviewer) == 1 else "", reviewer_invalid=reviewer_invalid,
         )
-        if viewer.can_view(task):
-            visible.append(task)
+        visible.append(task)
     visible.sort(key=lambda task: (task.state != ACTIVE, task.due or date.max.isoformat(), task.title.casefold()))
     return visible
+def publication_error(task: Assignment) -> str:
+    if not task.due:
+        return "Укажите срок исполнения."
+    if task.participant_conflict:
+        return "Уточните состав, роли и порядок сдачи."
+    if task.reviewer_invalid:
+        return "Проверьте MAX ID проверяющего. У него должны быть права проверки, и он не может быть исполнителем этого поручения."
+    if task.mode == SHARED and not task.participant(task.reporter):
+        return "Укажите, кто из участников сдаёт общий отчёт."
+    if task.mode == INDIVIDUAL and not task.required_participants():
+        return "Добавьте хотя бы одного исполнителя или ответственного."
+    if not task.participants and not task.employee_id:
+        return "Назначьте исполнителя."
+    return ""
 
 
 def sync_employee_ids(client: ditable.Ditable, registrations: list[list[str]], admitted: set[str]) -> int:
@@ -322,6 +367,9 @@ def dashboard_launch(user_id: str, bot_token: str, tasks: list[Assignment]) -> s
         row.pop("id")
         row.pop("reporter")
         row.pop("participant_conflict")
+        row.pop("reviewer")
+        row.pop("reviewer_invalid")
+        row.pop("published")
         row["participants"] = [{key: person[key] for key in ("name", "unit", "role", "due", "status")}
                                for person in row["participants"]]
         rows.append(row)

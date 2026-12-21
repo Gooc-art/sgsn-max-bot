@@ -18,6 +18,7 @@ from connect_okr_storage import (
 
 import assignments
 import ditable
+import employee_registry
 import okr_data
 
 
@@ -61,6 +62,15 @@ GROUP_FIELDS = {
         assignments.PARTICIPANT_STATUS: "single-select", assignments.PARTICIPANT_COMMENT: "long-text",
         "Что сделать": "long-text",
     },
+}
+NOTICE_COLUMNS = {
+    assignments.PUBLICATION: {
+        "column_type": "single-select",
+        "column_data": {"options": [
+            {"id": "100001", "name": assignments.PUBLISHED, "color": "#DDFFE6", "textColor": "#212529"},
+        ]},
+    },
+    assignments.REVIEWER: {"column_type": "text"},
 }
 
 
@@ -284,6 +294,40 @@ def check_running() -> None:
         check_group_links(client)
 
 
+def enable_notices() -> None:
+    env = service_environment()
+    token = env.get(TOKEN_NAME, "").strip()
+    if not token:
+        raise SetupError("Connect the assignments base before enabling publication.")
+    client = ditable.Ditable(token)
+    fields = table_fields(client)
+    reporter_target = group_schema(client, fields)
+    if not reporter_target or not active_token_matches(token, reporter_target):
+        raise SetupError("The live assignment group connection is required.")
+    if any(not fields.get(name, {}).items() >= expected.items() for name, expected in FIELDS.items()):
+        raise SetupError("The live assignment schema does not match the template.")
+    for column, spec in NOTICE_COLUMNS.items():
+        existing = fields[assignments.TASKS].get(column)
+        if existing and existing != spec["column_type"]:
+            raise SetupError(f"The column «{column}» has a different type.")
+        if not existing:
+            client.base_request("POST", "/columns/", {
+                "table_name": assignments.TASKS, "column_name": column, **spec,
+            })
+    tables = client.base_request("GET", "/metadata/")["metadata"]["tables"]
+    tasks = next(table for table in tables if table["name"] == assignments.TASKS)
+    by_name = {column["name"]: column for column in tasks["columns"]}
+    if (any(by_name.get(name, {}).get("type") != spec["column_type"] for name, spec in NOTICE_COLUMNS.items())
+            or not any(option["name"] == assignments.PUBLISHED
+                       for option in (by_name[assignments.PUBLICATION].get("data") or {}).get("options", []))):
+        raise SetupError("DiTable did not confirm the publication fields and option.")
+    print("::notice::The running bot's DiTable has both publication fields and the opt-in publication option.")
+    with employee_registry.database() as db:
+        ready = db.execute("SELECT 1 FROM sqlite_master WHERE name='assignment_notices' AND type='table'").fetchone()
+    if ready:
+        print("::notice::The live notification database is initialized.")
+
+
 def connect(token: str) -> None:
     client, already_linked, reporter_target = check_base(token)
     if active_token_matches(token, reporter_target):
@@ -336,6 +380,8 @@ if __name__ == "__main__":
             prepare_transfer()
         elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_check":
             check_running()
+        elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_notices":
+            enable_notices()
         else:
             token = os.environ.pop(TOKEN_NAME, "").strip()
             envelope = os.environ.pop("SGSN_ASSIGNMENTS_ENVELOPE", "")
