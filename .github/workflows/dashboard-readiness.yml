@@ -82,4 +82,13 @@ jobs:
               "with_legacy_executor":sum(a.one_link(r.get("Исполнитель")) in staff for r in status),
               "participant_rows":len(persons),"valid_links":len(participant_links),
               "visible":len(a.read_assignments(client,a.Viewer("","",False,True),staff,units))})
+          from scripts.connect_assignments import table_fields
+          shape=table_fields(client).get(a.TASKS,{})
+          names=("Поручение","Состояние",a.REPORT_MODE,"Ожидаемый результат","Срок исполнения")
+          def state(key):
+              return {"field_type":shape.get(key), "present":sum(r.get(key) not in (None,"",[],{}) for r in tasks),
+                      "value_types":sorted({type(r.get(key)).__name__ for r in tasks}),
+                      "rich_text_present":sum(isinstance(r.get(key),dict) and bool(r[key].get("text")) for r in tasks)}
+          print("field_shape",{k:state(k) for k in names})
+          print("participant_join",bool(set(a.one_link(p.get("Поручение")) for p in participant_links) & {r["_id"] for r in tasks}))
           PY
