@@ -13,7 +13,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: |
+      - env:
+          DASHBOARD_DEPLOY_IAM: ${{ secrets.SGSN_OKR_DEPLOY_IAM_TOKEN }}
+        run: |
           set -eu
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
@@ -91,4 +93,27 @@ jobs:
                       "rich_text_present":sum(isinstance(r.get(key),dict) and bool(r[key].get("text")) for r in tasks)}
           print("field_shape",{k:state(k) for k in names})
           print("participant_join",bool(set(a.one_link(p.get("Поручение")) for p in participant_links) & {r["_id"] for r in tasks}))
+          import hashlib
+          def probe(url,body=None,token=None):
+              headers={"Origin":okr_function.ORIGIN}
+              if token: headers["Authorization"]="Bearer "+token
+              if body is not None: headers["Content-Type"]="text/plain;charset=UTF-8"
+              try:
+                  req=urllib.request.Request(url,data=body,headers=headers)
+                  with urllib.request.build_opener(okr_data.NoRedirect()).open(req,timeout=10) as response:
+                      return response.status,response.headers,response.read(900000)
+              except urllib.error.HTTPError as error:
+                  return error.code,error.headers,b""
+              except Exception:
+                  return 0,{},b""
+          live_html=probe(okr_function.ORIGIN+"/okr.html")
+          print("public_shell",live_html[0],hashlib.sha256(live_html[2]).hexdigest(),b'execution_access' in live_html[2])
+          for label in ("","?view=execution_access","?view=execution"):
+              s,h,b=probe("https://functions.yandexcloud.net/d4ek0hmsp38isbg3e535"+label,b"")
+              print("anonymous_max_route",label or "okr",s,h.get("Access-Control-Allow-Origin")==okr_function.ORIGIN)
+          token=os.environ.get("DASHBOARD_DEPLOY_IAM","")
+          if token:
+              print("deployer_function_metadata",probe("https://serverless-functions.api.cloud.yandex.net/functions/v1/functions/d4ek0hmsp38isbg3e535",token=token)[0])
+          else:
+              print("deployer_function_metadata","not_configured")
           PY
