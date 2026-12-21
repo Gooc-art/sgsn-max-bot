@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hmac
 import os
 import re
@@ -21,6 +22,8 @@ import okr_data
 
 TOKEN_NAME = "SGSN_ASSIGNMENTS_DITABLE_API_TOKEN"
 ENV_FILE = okr_data.STATE_DIR / "assignments.env"
+TRANSFER_KEY = okr_data.STATE_DIR / "assignments-transfer.pem"
+TRANSFER_LIFETIME = 900
 DROP_IN = Path.home() / ".config" / "systemd" / "user" / f"{SERVICE}.d" / "zz-assignments.conf"
 FIELDS = {
     assignments.UNITS: {"Название": "text"},
@@ -31,6 +34,39 @@ FIELDS = {
     },
     "Отчёты": {"Поручение": "link", "Вид": "single-select"},
 }
+
+
+def openssl(*args: str, data: bytes = b"") -> bytes:
+    result = subprocess.run(["openssl", *args], input=data, capture_output=True, timeout=30)
+    if result.returncode:
+        raise SetupError("The one-time credential transfer could not be processed.")
+    return result.stdout
+
+
+def prepare_transfer() -> None:
+    key = openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072")
+    public_key = openssl("pkey", "-pubout", "-outform", "DER", data=key)
+    write_private(TRANSFER_KEY, key)
+    print(f"::notice::assignments-public-key {base64.b64encode(public_key).decode()}")
+
+
+def receive_transfer(envelope: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9+/]{512}", envelope):
+        raise SetupError("Supply only the encrypted one-time assignments envelope.")
+    try:
+        if not 0 <= time.time() - TRANSFER_KEY.stat().st_mtime <= TRANSFER_LIFETIME:
+            TRANSFER_KEY.unlink(missing_ok=True)
+            raise SetupError("The one-time assignments key expired. Generate a new key.")
+    except FileNotFoundError:
+        raise SetupError("Generate a one-time assignments key on BOTSGSN first.") from None
+    decrypted = openssl("pkeyutl", "-decrypt", "-inkey", str(TRANSFER_KEY),
+                        "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
+                        data=base64.b64decode(envelope, validate=True))
+    TRANSFER_KEY.unlink()
+    try:
+        return decrypted.decode("ascii")
+    except UnicodeDecodeError:
+        raise SetupError("The encrypted assignments credential is invalid.") from None
 
 
 def check_base(token: str) -> None:
@@ -95,11 +131,17 @@ def connect(token: str) -> None:
 
 
 if __name__ == "__main__":
-    token = os.environ.pop(TOKEN_NAME, "").strip()
     try:
-        if not re.fullmatch(r"[A-Za-z0-9._+/=-]+", token):
-            raise SetupError(f"Set {TOKEN_NAME} in GitHub Actions Secrets.")
-        connect(token)
+        if os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_key":
+            prepare_transfer()
+        else:
+            token = os.environ.pop(TOKEN_NAME, "").strip()
+            envelope = os.environ.pop("SGSN_ASSIGNMENTS_ENVELOPE", "")
+            if envelope:
+                token = receive_transfer(envelope)
+            if not re.fullmatch(r"[A-Za-z0-9._+/=-]+", token):
+                raise SetupError(f"Set {TOKEN_NAME} in GitHub Actions Secrets or use the one-time transfer.")
+            connect(token)
     except SetupError as error:
         print(f"::error::{error}")
         raise SystemExit(1) from None
