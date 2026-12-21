@@ -116,4 +116,18 @@ jobs:
               print("deployer_function_metadata",probe("https://serverless-functions.api.cloud.yandex.net/functions/v1/functions/d4ek0hmsp38isbg3e535",token=token)[0])
           else:
               print("deployer_function_metadata","not_configured")
+          raw=client.base_request("GET","/metadata/")["metadata"]
+          meta=next(s for s in raw["tables"] if s["name"]==a.TASKS)
+          by_name={c["name"]:c for c in meta["columns"]}
+          st=by_name["Состояние"]
+          opts=[str(o.get("name","")) for o in (st.get("data") or {}).get("options",[]) if isinstance(o,dict)]
+          expected={a.ACTIVE,a.CLOSED,a.CANCELLED,a.READY,"Черновик","Новое","Открыто","К исполнению","Выдано","Поставлено","На контроле","Завершено","Активно","Действует","План","Выполнено","Назначено","Не начато"}
+          print("supported_status_options", sorted(set(opts)&expected))
+          print("current_status_categories",{value:sum(a.text(r,"Состояние")==value for r in tasks) for value in sorted(expected) if any(a.text(r,"Состояние")==value for r in tasks)})
+          print("unnamed_nonblank",sum(not a.text(r,"Поручение") and any(a.text(r,k) for k in ("Ожидаемый результат","Что сделать","Содержание","Наименование","Название","Тема","Срок исполнения")) for r in tasks))
+          print("known_title_columns",{k:sum(bool(a.text(r,k)) for r in tasks) for k in ("Поручение","Что сделать","Содержание","Наименование","Название","Тема","Ожидаемый результат") if k in by_name})
+          exact={n for n in units.values() if n}
+          roots={n.split(" / ",1)[0].strip() for n in exact}
+          ter={n.strip() for n in live.get("SGSN_ASSIGNMENTS_EXECUTION_TU_NAMES","").split("|") if n.strip()}
+          print("org_inventory",{"total":len(exact),"top_level":len(roots),"other_roots":len(roots-ter),"nested":len(exact-roots),"configured":len(ter)})
           PY
