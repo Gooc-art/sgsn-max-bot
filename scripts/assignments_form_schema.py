@@ -183,3 +183,55 @@ def ensure_work_view(client: ditable.Ditable) -> dict:
     if view.get("_id") != created["_id"] or not _work_view_matches(view, hidden):
         raise SchemaError(f"DiTable не подтвердила скрытые поля представления «{WORK_VIEW}».")
     return view
+
+
+WORK_COLUMNS = (
+    "Поручение", *assignments.DIRECT_ROLES, "Срок исполнения", "Ожидаемый результат", assignments.PUBLICATION,
+)
+
+
+def arrange_work_columns(client: ditable.Ditable) -> None:
+    """Keep the original fields and links while moving entry fields next to the title."""
+    def read():
+        tables, missing = _read_schema(client)
+        if missing:
+            raise SchemaError("ДиТейбл ещё не подтвердил новые поля.")
+        return {column["name"]: column["key"] for column in tables[assignments.TASKS]["columns"]}
+
+    def move(field: str, anchor: str, keys: dict):
+        client.base_request("PUT", "/columns/", {
+            "op_type": "move_column", "table_name": assignments.TASKS,
+            "column": keys[field], "target_column": keys[anchor],
+        })
+        actual = read()
+        if actual != keys or next(iter(actual)) != WORK_COLUMNS[0]:
+            raise SchemaError("ДиТейбл вернул неожиданные поля после изменения порядка.")
+        return actual
+
+    keys = read()
+    if not set(WORK_COLUMNS) <= keys.keys() or next(iter(keys)) != WORK_COLUMNS[0]:
+        raise SchemaError("Не удалось определить рабочие поля поручения.")
+    direction = None
+    for index, field in enumerate(WORK_COLUMNS[1:], 1):
+        current = list(keys)
+        if current[index] == field:
+            continue
+        # Servers accept a target column. Read its observed placement before
+        # choosing the anchor for the rest of the fields.
+        if direction is None:
+            anchor = current[index]
+            keys = move(field, anchor, keys)
+            actual = list(keys)
+            if actual.index(field) + 1 == actual.index(anchor):
+                direction = "before"
+            elif actual.index(field) - 1 == actual.index(anchor):
+                direction = "after"
+            else:
+                raise SchemaError("ДиТейбл не подтвердил положение рядом с опорным полем.")
+            if actual[index] == field:
+                continue
+        current = list(keys)
+        anchor = current[index] if direction == "before" else WORK_COLUMNS[index - 1]
+        keys = move(field, anchor, keys)
+        if tuple(list(keys)[:index + 1]) != WORK_COLUMNS[:index + 1]:
+            raise SchemaError("ДиТейбл не подтвердил рабочий порядок колонок.")

@@ -19,7 +19,7 @@ def link(name, key, table, target, *, multiple=False):
 
 
 class AssignmentBase:
-    def __init__(self, *, gateway=True, old_view_api=False):
+    def __init__(self, *, gateway=True, old_view_api=False, move_after=True):
         self.client = ditable.Ditable("fake")
         self.client.gateway = gateway
         self.client.access_token = "fake-access"
@@ -29,6 +29,7 @@ class AssignmentBase:
         self.client.request = self.request
         self.calls = []
         self.old_view_api = old_view_api
+        self.move_after = move_after
         self.fail_column = None
         self.missing_readback = None
         self.tables = {
@@ -41,6 +42,7 @@ class AssignmentBase:
                 link("Участники", "members", "tasks", "members", multiple=True),
                 link(assignments.REPORTER, "reporter", "tasks", "members"),
                 column("Дата постановки", "date", "date"), column("Срок исполнения", "date", "due"),
+                column("Ожидаемый результат", "long-text", "expected"),
                 column(assignments.PUBLICATION, "single-select", "pub"),
             ],
             assignments.PARTICIPANTS: [
@@ -77,6 +79,13 @@ class AssignmentBase:
             if self.fail_column == field:
                 raise TimeoutError("reply lost")
             return new
+        if method == "PUT" and url.path == "/columns/" and body.get("op_type") == "move_column":
+            cols = self.tables[body["table_name"]]
+            old = next(i for i, col in enumerate(cols) if col["key"] == body["column"])
+            field = cols.pop(old)
+            target = next(i for i, col in enumerate(cols) if col["key"] == body["target_column"])
+            cols.insert(target + int(self.move_after), field)
+            return {"success": True}
         if url.path.startswith("/views/"):
             if parse_qs(url.query) != {"table_name": [assignments.TASKS]}:
                 raise AssertionError(url.query)
@@ -169,6 +178,21 @@ class AssignmentFormSchemaTest(unittest.TestCase):
         with self.assertRaises(schema.SchemaError):
             schema.ensure_work_view(base.client)
         self.assertEqual(base.writes(), [])
+
+    def test_arranges_entry_fields_without_replacing_columns(self):
+        for move_after in (False, True):
+            with self.subTest(move_after=move_after):
+                base = AssignmentBase(move_after=move_after)
+                schema.ensure_schema(base.client)
+                base.calls.clear()
+                before = {col["key"]: copy.deepcopy(col) for col in base.tables[assignments.TASKS]}
+                schema.arrange_work_columns(base.client)
+                ordered = base.tables[assignments.TASKS]
+                self.assertEqual(tuple(col["name"] for col in ordered[:len(schema.WORK_COLUMNS)]), schema.WORK_COLUMNS)
+                self.assertEqual({col["key"]: col for col in ordered}, before)
+                count = len(base.writes())
+                schema.arrange_work_columns(base.client)
+                self.assertEqual(len(base.writes()), count)
 
 
 if __name__ == "__main__":

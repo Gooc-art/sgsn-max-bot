@@ -369,6 +369,14 @@ def configure_form() -> None:
         print(f"::warning::Work view could not be verified ({type(error).__name__}); the verified staff fields remain available.")
     else:
         print("::notice::The DiTable work view was verified through the API.")
+    try:
+        assignments_form_schema.arrange_work_columns(client)
+    except urllib.error.HTTPError as error:
+        print(f"::warning::Column order request returned HTTP {error.code}; the work view remains available.")
+    except (ValueError, RuntimeError) as error:
+        print(f"::warning::Column order could not be verified ({type(error).__name__}); the work view remains available.")
+    else:
+        print("::notice::Staff, deadline, result and publication fields were verified directly after the task name.")
 
 
 def connect(token: str) -> None:
