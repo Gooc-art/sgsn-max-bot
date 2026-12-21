@@ -22,10 +22,10 @@ ROW_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
 
 
 class LinkedRowUncertain(RuntimeError):
-    """Publication or draft removal could not be verified. Check row_id before retrying."""
+    """A linked row change could not be verified. Check row_id before retrying."""
 
     def __init__(self, row_id: str) -> None:
-        super().__init__("DITABLE could not confirm the final state of the new row")
+        super().__init__("DITABLE could not confirm the final state of the linked row")
         self.row_id = row_id
 
 
@@ -177,14 +177,80 @@ class Ditable:
         if not confirmed:
             raise LinkedRowUncertain(row_id)
 
-    def _add_relation(self, table: dict, row_id: str, link: dict, target: dict, target_row: str) -> None:
+    def _add_relations(self, table: dict, row_id: str, link: dict, target: dict, target_rows: list[str]) -> None:
         if self.gateway:
-            relation = {"table_id": table["_id"], "other_table_id": target["_id"],
-                        "other_rows_ids_map": {row_id: [target_row]}}
+            tables = {"table_id": table["_id"], "other_table_id": target["_id"]}
         else:
-            relation = {"table_name": table["name"], "other_table_name": target["name"],
-                        "table_row_id": row_id, "other_table_row_id": target_row}
-        self.base_request("POST", "/links/", {"link_id": link["data"]["link_id"], **relation})
+            tables = {"table_name": table["name"], "other_table_name": target["name"]}
+        if not self.gateway and len(target_rows) == 1:
+            relation = {"table_row_id": row_id, "other_table_row_id": target_rows[0]}
+        else:
+            relation = {"other_rows_ids_map": {row_id: target_rows}}
+        self.base_request("POST", "/links/", {"link_id": link["data"]["link_id"], **tables, **relation})
+
+    def add_staff_links_if_empty(self, table_name: str, row_id: str, field: str, other_table: str,
+                                 target_rows: list[str]) -> None:
+        """Backfill one staff field without replacing links or completing a partial selection."""
+        if not isinstance(target_rows, list) or not target_rows:
+            raise ValueError("A nonempty list of linked staff IDs is required")
+        targets = target_rows.copy()
+        if any(not isinstance(item, str) or not ROW_ID.fullmatch(item) for item in [row_id, *targets]):
+            raise ValueError("Invalid linked row ID")
+        wanted = set(targets)
+        if len(wanted) != len(targets):
+            raise ValueError("Duplicate linked staff IDs")
+
+        tables = self.base_request("GET", "/metadata/")["metadata"]["tables"]
+        # A name must identify exactly one table or column before we can write.
+        table, = (t for t in tables if t["name"] == table_name)
+        target, = (t for t in tables if t["name"] == other_table)
+        link, = (c for c in table["columns"] if c["name"] == field)
+        data = link.get("data") or {}
+        if (link.get("type") != "link" or not isinstance(data, dict) or data.get("is_multiple") is not True
+                or not all(isinstance(value, str) and value for value in (
+                    table.get("_id"), target.get("_id"), link.get("key"), data.get("link_id")))
+                or data.get("table_id") != table["_id"] or data.get("other_table_id") != target["_id"]):
+            raise ValueError("The DITABLE multiple link does not match the requested tables")
+        for column in target.get("columns", []):
+            reverse = column.get("data") or {}
+            if (column.get("type") == "link" and reverse.get("link_id") == data["link_id"]
+                    and reverse.get("is_multiple") is not True):
+                raise ValueError("The reverse staff link could displace an existing assignment")
+
+        def already_set() -> bool:
+            row = self._read_row(table_name, row_id)
+            if field in row and link["key"] in row and row[field] != row[link["key"]]:
+                raise ValueError("Ambiguous DITABLE staff selection")
+            items = _cell(row, link)
+            if items is None or items == []:  # Sparse rows can omit empty cells.
+                return False
+            if not isinstance(items, list):
+                raise ValueError("Invalid DITABLE staff selection")
+            ids = [item.get("row_id") if isinstance(item, dict) else item for item in items]
+            if len(ids) != len(wanted) or not all(isinstance(item, str) for item in ids) or set(ids) != wanted:
+                raise ValueError("The staff selection already contains different links")
+            return True
+
+        if already_set():
+            return
+        for staff_id in targets:
+            self._read_row(other_table, staff_id)
+        # SeaTable has no conditional link write. Recheck after validating the
+        # staff, then use a single additive POST. PUT would replace concurrent edits.
+        if already_set():
+            return
+        post_error = None
+        try:
+            self._add_relations(table, row_id, link, target, targets)
+        except Exception as error:
+            # A timeout can hide a successful write. Verify without retrying.
+            post_error = error
+        try:
+            if already_set():
+                return
+        except Exception as error:
+            raise LinkedRowUncertain(row_id) from error
+        raise LinkedRowUncertain(row_id) from post_error
 
     def link_empty_cell(self, table_name: str, row_id: str, field: str, target_name: str, target_row: str) -> None:
         if not ROW_ID.fullmatch(row_id) or not ROW_ID.fullmatch(target_row):
@@ -199,7 +265,7 @@ class Ditable:
         if _cell(self._read_row(table_name, row_id), link):
             raise ValueError("The link is already set")
         self._read_row(target_name, target_row)
-        self._add_relation(table, row_id, link, target, target_row)
+        self._add_relations(table, row_id, link, target, [target_row])
         result = _cell(self._read_row(table_name, row_id), link)
         item = result[0] if isinstance(result, list) and len(result) == 1 else None
         if (item.get("row_id") if isinstance(item, dict) else item) != target_row:
@@ -252,7 +318,7 @@ class Ditable:
 
         try:
             for link, target, target_row in relations:
-                self._add_relation(table, row_id, link, target, target_row)
+                self._add_relations(table, row_id, link, target, [target_row])
             read_linked()
         except Exception:
             self._discard_new_row(table_name, row_id)

@@ -33,6 +33,13 @@ INDIVIDUAL = "Каждый за свою часть"
 SHARED = "Один отчёт на всех"
 COEXECUTOR = "Соисполнитель"
 ROLES = {"Ответственный", "Исполнитель", COEXECUTOR}
+DIRECT_ROLES = {
+    "Исполнители": "Исполнитель", "Соисполнители": COEXECUTOR, "Ответственные": "Ответственный",
+}
+DIRECT_SYNC = "Состав синхронизирован"
+DIRECT_MIGRATING = "Перенос"
+EXCLUDED = "Исключён из состава"
+YES = "Да"
 PARTICIPANT_STATUS = "Статус участника"
 PARTICIPANT_COMMENT = "Комментарий участника"
 DONE = "Выполнено"
@@ -92,6 +99,7 @@ class Assignment:
     reviewer: str = ""
     reviewer_invalid: bool = False
     author: str = ""
+    former_participants: tuple[Participant, ...] = ()
 
     def participant(self, employee_id: str) -> Participant | None:
         return next((person for person in self.participants if person.employee_id == employee_id), None)
@@ -130,8 +138,9 @@ class Viewer:
             return False
         if task.reviewer:
             return self.service_manager or self.manager and self.employee_id == task.reviewer
-        if task.participants:
-            return all(self.can_manage(person.unit, person.employee_id) for person in task.participants)
+        people = (*task.participants, *task.former_participants)
+        if people:
+            return all(self.can_manage(person.unit, person.employee_id) for person in people)
         return self.can_manage(task.unit, task.employee_id)
 
     def can_manage(self, unit: str, employee_id: str) -> bool:
@@ -173,6 +182,31 @@ def one_link(value: object) -> str:
     link = value[0]
     row_id = link.get("row_id") if isinstance(link, dict) else link
     return row_id if isinstance(row_id, str) and ROW_ID.fullmatch(row_id) else ""
+
+
+def direct_roster(row: dict) -> tuple[bool, dict[str, str], bool]:
+    """Return whether the card controls membership, its unambiguous choices and any conflicts."""
+    managed = text(row, DIRECT_SYNC) == YES
+    roles = {}
+    conflict = set()
+    invalid = False
+    for column, role in DIRECT_ROLES.items():
+        value = row.get(column)
+        if not value:
+            continue
+        managed = True
+        if not isinstance(value, list):
+            invalid = True
+            continue
+        for link in value:
+            employee_id = one_link([link])
+            if not employee_id:
+                invalid = True
+            elif employee_id in roles:
+                conflict.add(employee_id)
+            else:
+                roles[employee_id] = role
+    return managed, {employee_id: role for employee_id, role in roles.items() if employee_id not in conflict}, invalid or bool(conflict)
 
 
 def text(row: dict, field: str) -> str:
@@ -223,6 +257,7 @@ def load_tasks(client: ditable.Ditable, staff: dict[str, dict], units: dict[str,
         if text(row, MAX_ID):
             by_max_id[text(row, MAX_ID)].append(employee_id)
     participants = defaultdict(dict)
+    former = defaultdict(list)
     conflict = set()
     if groups_enabled():
         for row in client.list_rows(PARTICIPANTS):
@@ -231,26 +266,43 @@ def load_tasks(client: ditable.Ditable, staff: dict[str, dict], units: dict[str,
                 continue
             employee_id = one_link(row.get("Сотрудник"))
             role = text(row, "Роль")
-            if (employee_id not in staff or role not in ROLES or employee_id in participants[task_id]
+            excluded = text(row, EXCLUDED) == YES
+            if (employee_id not in staff or role not in ROLES or not excluded and employee_id in participants[task_id]
                     or not ROW_ID.fullmatch(row["_id"])):
-                conflict.add(task_id)
+                if not excluded:
+                    conflict.add(task_id)
                 continue
             owner = staff[employee_id]
-            participants[task_id][employee_id] = Participant(
+            person = Participant(
                 row["_id"], employee_id, text(owner, "ФИО"), units.get(one_link(owner.get("Управление")), ""),
                 role, iso_day(row, "Срок участника"), text(row, PARTICIPANT_STATUS) or ACTIVE,
                 text(row, "Что сделать"), text(row, PARTICIPANT_COMMENT),
             )
+            if excluded:
+                former[task_id].append(person)
+            else:
+                participants[task_id][employee_id] = person
     visible = []
     for row in client.list_rows(TASKS):
         row_id = row["_id"]
         employee_id = one_link(row.get("Исполнитель"))
         state = text(row, "Состояние")
         title = text(row, "Поручение")
-        people = tuple(sorted(participants[row_id].values(), key=lambda p: (p.name.casefold(), p.id)))
+        card, wanted, bad_links = (
+            direct_roster(row) if groups_enabled() and text(row, DIRECT_SYNC) != DIRECT_MIGRATING else (False, {}, False)
+        )
+        current = participants[row_id]
+        history = list(former[row_id])
+        if card:
+            history.extend(p for key, p in current.items() if key not in wanted)
+            current = {key: p for key, p in current.items() if key in wanted}
+        people = tuple(sorted(current.values(), key=lambda p: (p.name.casefold(), p.id)))
         mode = text(row, REPORT_MODE) if groups_enabled() else ""
-        invalid = row_id in conflict or bool(people and mode not in {INDIVIDUAL, SHARED})
-        if mode or people or row_id in conflict:
+        if card and not mode:
+            mode = INDIVIDUAL
+        pending = card and {key: person.role for key, person in current.items()} != wanted
+        invalid = row_id in conflict or bad_links or pending or bool(people and mode not in {INDIVIDUAL, SHARED})
+        if mode or people or row_id in conflict or card:
             employee_id = ""
         expected = text(row, "Ожидаемый результат")
         issued = iso_day(row, "Дата постановки")
@@ -287,10 +339,13 @@ def load_tasks(client: ditable.Ditable, staff: dict[str, dict], units: dict[str,
             published=text(row, PUBLICATION) == PUBLISHED,
             reviewer=reviewer[0] if len(reviewer) == 1 else "", reviewer_invalid=reviewer_invalid,
             author=author[0] if len(author) == 1 else "",
+            former_participants=tuple(history),
         )
         visible.append(task)
     visible.sort(key=lambda task: (task.state != ACTIVE, task.due or date.max.isoformat(), task.title.casefold()))
     return visible
+
+
 def publication_error(task: Assignment) -> str:
     if not task.due:
         return "Укажите срок исполнения."
@@ -387,6 +442,7 @@ def dashboard_launch(user_id: str, bot_token: str, tasks: list[Assignment]) -> s
         row.pop("reviewer")
         row.pop("reviewer_invalid")
         row.pop("author")
+        row.pop("former_participants")
         row.pop("published")
         row["participants"] = [{key: person[key] for key in ("name", "unit", "role", "due", "status")}
                                for person in row["participants"]]

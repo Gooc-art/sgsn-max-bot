@@ -28,6 +28,7 @@ import assignment_creation
 import assignment_menu
 import assignment_notices
 import assignment_reports
+import assignment_roster
 import assignments
 import execution_dashboard
 from assignment_menu import Request as AssignmentRequest, control_buttons as assignment_control_buttons
@@ -1114,6 +1115,10 @@ def assignment_notice_worker() -> None:
     assignment_notices.recover()
     while True:
         assignment_notices_changed.clear()
+        try:
+            assignment_roster.synchronize(client)
+        except Exception as error:
+            print(f"Assignments roster unavailable: {type(error).__name__}", file=sys.stderr)
         try:
             admitted = load_allowed_users() | {normalize_user_id(uid) for uid in ACCESS_ADMIN_USER_IDS}
             assignment_notices.deliver(client, admitted, is_allowed, send_text)

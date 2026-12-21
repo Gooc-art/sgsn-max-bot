@@ -130,7 +130,8 @@ def read_overview(client: ditable.Ditable, viewer: a.Viewer, tasks: list[a.Assig
             report = parse_report(row, task_id)
             task = by_id[task_id]
             if task.mode or task.participants:
-                if report.scope not in SCOPES or not any(p.id == report.participant_id for p in task.participants):
+                if report.scope not in SCOPES or not any(
+                        p.id == report.participant_id for p in (*task.participants, *task.former_participants)):
                     continue
             elif report.scope or report.participant_id:
                 continue

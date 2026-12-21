@@ -329,6 +329,48 @@ def enable_notices() -> None:
         print("::notice::The live notification database is initialized.")
 
 
+def configure_form() -> None:
+    import assignments_form_cleanup
+    import assignments_form_schema
+
+    env = service_environment()
+    token = env.get(TOKEN_NAME, "").strip()
+    if not token:
+        raise SetupError("Connect the assignments base before configuring its work view.")
+    client = ditable.Ditable(token)
+    client.authenticate()
+    fields = table_fields(client)
+    reporter_target = group_schema(client, fields)
+    pinned = env.get("SGSN_ASSIGNMENTS_EXPECTED_BASE_UUID", "").strip()
+    if (pinned and client.base_uuid != pinned or not reporter_target
+            or not active_token_matches(token, reporter_target)):
+        raise SetupError("The live assignment group connection is required.")
+    if any(not fields.get(name, {}).items() >= expected.items() for name, expected in FIELDS.items()):
+        raise SetupError("The live assignment schema does not match the template.")
+
+    fingerprints = os.environ.get("SGSN_ASSIGNMENTS_TITLE_FINGERPRINTS", "").split()
+    if len(fingerprints) > 2 or any(not re.fullmatch(r"[a-f0-9]{64}", fingerprint) for fingerprint in fingerprints):
+        raise SetupError("Use up to two exact SHA-256 title fingerprints.")
+    assignments_form_schema.ensure_schema(client)
+    print("::notice::DiTable confirmed three direct staff links and both synchronization fields.")
+    if fingerprints:
+        recovered = assignments_form_cleanup.recover_titles(client, allowed_fingerprints=fingerprints, apply=True)
+        print(f"::notice::Verified restored titles: {len(recovered)}.")
+    rows = client.list_rows(assignments.TASKS)
+    direct = sum(assignments.direct_roster(row)[0] for row in rows)
+    missing_titles = sum(not assignments.text(row, "Поручение") for row in rows)
+    print(f"::notice::Verified assignment rows: {len(rows)}. Direct rosters: {direct}. "
+          f"Empty task titles: {missing_titles}.")
+    try:
+        assignments_form_schema.ensure_work_view(client)
+    except urllib.error.HTTPError as error:
+        print(f"::warning::Work view request returned HTTP {error.code}; the verified staff fields remain available.")
+    except (ValueError, RuntimeError) as error:
+        print(f"::warning::Work view could not be verified ({type(error).__name__}); the verified staff fields remain available.")
+    else:
+        print("::notice::The DiTable work view was verified through the API.")
+
+
 def connect(token: str) -> None:
     client, already_linked, reporter_target = check_base(token)
     if active_token_matches(token, reporter_target):
@@ -383,6 +425,8 @@ if __name__ == "__main__":
             check_running()
         elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_notices":
             enable_notices()
+        elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_form":
+            configure_form()
         else:
             token = os.environ.pop(TOKEN_NAME, "").strip()
             envelope = os.environ.pop("SGSN_ASSIGNMENTS_ENVELOPE", "")

@@ -230,7 +230,8 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
 def report_card(data: reports.Overview, report_id: str) -> Response:
     r = data.report(report_id)
     task = data.task(r.task_id)
-    submitter = next((p.name for p in task.participants if p.id == r.participant_id), task.employee)
+    submitter = next((p.name for p in (*task.participants, *task.former_participants)
+                      if p.id == r.participant_id), task.employee)
     lines = [task.title[:240], f"{r.kind} отчёт · {r.status}", f"Сдал(а) — {submitter[:120]}"]
     if r.scope:
         lines.append(r.scope)
@@ -253,7 +254,8 @@ def report_card(data: reports.Overview, report_id: str) -> Response:
             rows.append([(f"📄 {str(item.get('name') or 'Документ')[:80]}", url)])
     if r.files:
         lines.append(f"Файлов в ДИТейбле — {len(r.files)}")
-    if task.state == a.ACTIVE and not task.participant_conflict and data.viewer.can_review(task):
+    current_report = not r.participant_id or any(person.id == r.participant_id for person in task.participants)
+    if task.state == a.ACTIVE and current_report and not task.participant_conflict and data.viewer.can_review(task):
         if r.status == a.PENDING and r.kind in {a.INTERIM, a.FINAL}:
             rows += [[("✅ Принять", f"assignments:accept:{r.id}:{r.version}")],
                      [("↩️ Вернуть на доработку", f"assignments:return:{r.id}:{r.version}")]]

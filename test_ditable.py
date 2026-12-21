@@ -256,5 +256,124 @@ class LinkedRowTest(unittest.TestCase):
                 self.assertEqual(self.request.call_count, 7)
 
 
+class StaffLinksTest(unittest.TestCase):
+    def setUp(self):
+        self.client = ditable.Ditable("fake")
+        self.client.gateway = True
+        self.request = mock.Mock()
+        self.client.base_request = self.request
+        self.link = {"name": "Исполнители", "key": "role", "type": "link", "data": {
+            "table_id": "0002", "other_table_id": "0001", "link_id": "1005", "is_multiple": True,
+        }}
+        self.reverse = {"type": "link", "data": {"link_id": "1005", "is_multiple": True}}
+        self.metadata = {"metadata": {"tables": [
+            {"name": "Сотрудники", "_id": "0001", "columns": [self.reverse]},
+            {"name": "Поручения", "_id": "0002", "columns": [self.link]},
+        ]}}
+        self.empty = {"_id": "task", "Исполнители": []}
+        self.filled = {"_id": "task", "role": [{"row_id": "staff2"}, "staff1"]}
+        self.validated = [self.metadata, self.empty, {"_id": "staff1"}, {"_id": "staff2"}]
+
+    def fill(self):
+        return self.client.add_staff_links_if_empty(
+            "Поручения", "task", "Исполнители", "Сотрудники", ["staff1", "staff2"],
+        )
+
+    def test_gateway_and_legacy_batch_add_to_sparse_or_empty_rows_and_verify_all_ids(self):
+        for gateway, tables in (
+            (True, {"table_id": "0002", "other_table_id": "0001"}),
+            (False, {"table_name": "Поручения", "other_table_name": "Сотрудники"}),
+        ):
+            with self.subTest(gateway=gateway):
+                self.client.gateway = gateway
+                self.request.reset_mock()
+                self.request.side_effect = [
+                    *self.validated, {"_id": "task", "Соисполнители": ["other"]}, {"success": True}, self.filled,
+                ]
+                self.assertIsNone(self.fill())
+                convert = "convert_keys" if gateway else "convert"
+                task = f"/rows/task/?table_name={urllib.parse.quote('Поручения')}&{convert}=true"
+                staff = f"table_name={urllib.parse.quote('Сотрудники')}&{convert}=true"
+                self.assertEqual(self.request.call_args_list, [
+                    mock.call("GET", "/metadata/"), mock.call("GET", task),
+                    mock.call("GET", f"/rows/staff1/?{staff}"), mock.call("GET", f"/rows/staff2/?{staff}"),
+                    mock.call("GET", task),
+                    mock.call("POST", "/links/", {
+                        **tables, "link_id": "1005", "other_rows_ids_map": {"task": ["staff1", "staff2"]},
+                    }),
+                    mock.call("GET", task),
+                ])
+
+    def test_same_set_is_a_noop_even_if_filled_concurrently(self):
+        for reads in ([self.metadata], self.validated):
+            with self.subTest(reads=len(reads)):
+                self.request.reset_mock()
+                self.request.side_effect = [*reads, self.filled]
+                self.assertIsNone(self.fill())
+                self.assertEqual(self.request.call_count, len(reads) + 1)
+
+    def test_never_completes_partial_selections_or_overwrites_concurrent_edits(self):
+        for selected in (
+            {"role": ["staff1"]}, {"Исполнители": ["staff1", "staff1"]},
+            {"Исполнители": [{"row_id": "staff1"}, {"row_id": "manual"}]},
+            {"Исполнители": [{"display_value": "staff1"}, "staff2"]},
+            {"Исполнители": [], "role": ["manual"]}, {"Исполнители": "manual"},
+        ):
+            for reads in ([self.metadata], self.validated):
+                with self.subTest(selected=selected, reads=len(reads)):
+                    self.request.reset_mock()
+                    self.request.side_effect = [*reads, {"_id": "task", **selected}]
+                    with self.assertRaises(ValueError):
+                        self.fill()
+                    self.assertTrue(all(call.args[0] == "GET" for call in self.request.call_args_list))
+
+    def test_invalid_or_duplicate_ids_fail_before_accessing_the_base(self):
+        for row_id, ids in (("../task", ["staff1"]), ("task", []), ("task", ["staff1", "staff1"]),
+                            ("task", ["staff1", "../staff2"]), ("task", ["staff1", None])):
+            with self.subTest(ids=ids, row_id=row_id), self.assertRaises(ValueError):
+                self.client.add_staff_links_if_empty("Поручения", row_id, "Исполнители", "Сотрудники", ids)
+        self.request.assert_not_called()
+
+    def test_requires_multiple_link_between_the_specified_tables(self):
+        self.request.return_value = self.metadata
+        tables = self.metadata["metadata"]["tables"]
+        for obj, change in (
+            (self.link, {"type": "text"}), (self.link["data"], {"link_id": ""}),
+            (self.link["data"], {"is_multiple": "true"}), (self.link["data"], {"is_multiple": False}),
+            (self.link["data"], {"other_table_id": "0003"}), (self.link["data"], {"table_id": "0001"}),
+            (self.reverse["data"], {"is_multiple": False}), (tables[1], {"columns": [self.link, self.link]}),
+            (self.metadata["metadata"], {"tables": [*tables, tables[0]]}),
+        ):
+            with self.subTest(change=change), mock.patch.dict(obj, change), self.assertRaises(ValueError):
+                self.fill()
+        self.assertTrue(all(call == mock.call("GET", "/metadata/") for call in self.request.call_args_list))
+
+    def test_wrong_staff_row_blocks_the_whole_batch(self):
+        self.request.side_effect = [*self.validated[:-1], {"_id": "other"}]
+        with self.assertRaises(RuntimeError):
+            self.fill()
+        self.assertTrue(all(call.args[0] == "GET" for call in self.request.call_args_list))
+
+    def test_timeout_after_a_successful_write_is_resolved_by_readback_alone(self):
+        self.request.side_effect = [*self.validated, self.empty, TimeoutError(), self.filled]
+        self.assertIsNone(self.fill())
+        self.assertEqual(self.request.call_count, 7)
+        self.assertEqual(self.request.call_args.args[0], "GET")
+
+    def test_uncertain_write_or_mismatched_readback_never_replaces_or_removes_links(self):
+        for result in (
+            [TimeoutError(), self.empty], [{"success": True}, TimeoutError()], [{"success": True}, self.empty],
+            [{"success": True}, {"_id": "task", "role": ["staff1", "staff2", "manual"]}],
+        ):
+            with self.subTest(result=result):
+                self.request.reset_mock()
+                self.request.side_effect = [*self.validated, self.empty, *result]
+                with self.assertRaises(ditable.LinkedRowUncertain) as caught:
+                    self.fill()
+                self.assertEqual(caught.exception.row_id, "task")
+                writes = [call.args[:2] for call in self.request.call_args_list if call.args[0] != "GET"]
+                self.assertEqual(writes, [("POST", "/links/")])
+
+
 if __name__ == "__main__":
     unittest.main()
