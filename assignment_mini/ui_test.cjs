@@ -3,8 +3,7 @@ const assert=require("node:assert/strict"), fs=require("node:fs/promises"), path
 const { chromium }=require(process.env.PLAYWRIGHT_MODULE||"playwright");
 const file=async name=>fs.readFile(path.join(__dirname,name),"utf8");
 async function main() {
-  const [base,css,html,js]=await Promise.all([file("../live-okr.html"),file("section.css"),file("section.html"),file("section.js")]);
-  const pageHtml=base.replace("</head>","<style>"+css+"</style></head>").replace("</body>",html+"<script>"+js+"</script></body>");
+  const pageHtml=await file("../okr-candidate.html");
   const pageUrl="https://sgsnsudservice.storage.yandexcloud.net/okr.html";
   const data={type:"execution",updated_at:"2026-12-20T11:00:00Z",today:"2026-12-20",
     units:["1-ТУ","2-ТУ","3-ТУ","4-ТУ"],
@@ -43,21 +42,33 @@ async function main() {
     await a.p.locator("#exec-list details").first().waitFor();
     assert.equal(await a.p.locator("#exec-areas button").count(),4,"all configured TUs including zeroes");
     assert.equal(await a.p.locator(".exec-kpi").filter({hasText:"Просрочено поручений"}).locator("strong").textContent(),"0");
-    assert.equal(await a.p.locator(".exec-kpi").filter({hasText:"На проверке"}).locator("strong").textContent(),"0","progress marker is not a report");
     assert.equal(await a.p.locator(".exec-kpi").filter({hasText:"Просрочено отчётов"}).locator("strong").textContent(),"2");
+    await a.p.locator(".exec-more > summary").click();
+    await a.p.locator(".exec-filter-toggle summary").click();
     await a.p.locator("#exec-from").fill("2026-12-20");
     assert.equal(await a.p.locator("#exec-list details").count(),1,"date range filters inclusive due date");
     await a.p.locator("#exec-from").fill("");
-    await a.p.locator(".exec-kpi").filter({hasText:"Просрочено отчётов"}).click();
+    await a.p.locator(".exec-more > summary").click();
+    const metric=a.p.locator(".exec-kpi").filter({hasText:"Просрочено отчётов"});
+    await metric.press("Enter");
+    assert.equal(await metric.evaluate(x=>x===document.activeElement),true,"retains keyboard focus");
+    assert.equal(await a.p.locator("#exec-areas .exec-area-line strong").allTextContents().then(x=>x.join(",")),"0,0,0,0");
+    await a.p.locator(".exec-more > summary").click();
+    await a.p.locator("#exec-refresh").click();
+    await a.p.locator("#exec-refresh:enabled").waitFor();
+    await a.p.locator(".exec-more > summary").click();
+    assert.equal(await a.p.locator("#exec-filter").inputValue(),"reports","refresh retains selection");
     assert.equal(await a.p.locator("#exec-list details").count(),1);
     await a.p.locator("#exec-list summary").first().click();
     assert.equal(await a.p.getByText("Уточнить число").isVisible(),true);
     assert.equal(await a.p.locator("#exec-list img").count(),0);
+    await a.p.locator(".exec-more > summary").click();
     const dl=a.p.waitForEvent("download");
     await a.p.locator("#exec-export").click();
     const d=await dl;
     const csv=await fs.readFile(await d.path(),"utf8");
     assert(csv.includes('"\'=задание <img src=x>"')&&csv.includes("Второй пример"),"CSV sanitizes formula and includes all, regardless of filter");
+    await a.p.locator(".exec-more > summary").click();
     await a.p.locator("#exec-back").click();
     assert(await a.p.locator("main.wrap:not(#exec-screen)").isVisible());
     assert.equal(await a.p.locator("#exec-list details").count(),0,"on return sensitive rows removed");

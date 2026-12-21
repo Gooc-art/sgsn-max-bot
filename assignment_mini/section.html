@@ -4,28 +4,47 @@
 </nav>
 <main id="exec-screen" class="wrap exec-screen" hidden>
   <header class="exec-head">
-    <div><p class="exec-kicker">СГСН ЯНАО</p><h1 tabindex="-1" id="exec-title">Контроль поручений</h1><p id="exec-fresh"></p></div>
-    <div class="exec-actions"><button type="button" id="exec-refresh">Обновить</button><button type="button" id="exec-export" hidden>Выгрузить CSV</button></div>
+    <div><h1 tabindex="-1" id="exec-title">Контроль исполнения</h1><p id="exec-fresh"></p></div>
+    <details class="exec-more">
+      <summary aria-label="Действия и фильтры" title="Действия и фильтры">⋯</summary>
+      <div class="exec-more-panel">
+        <div class="exec-actions"><button type="button" id="exec-refresh">Обновить</button><button type="button" id="exec-export" hidden>Выгрузить все (CSV)</button></div>
+        <details class="exec-filter-toggle"><summary>Фильтры и период</summary><div class="exec-filters">
+          <label>Управление<select id="exec-unit"></select></label>
+          <label>Исполнитель<select id="exec-employee"></select></label>
+          <label>Статус<select id="exec-filter"></select></label>
+          <label>Срок с<input id="exec-from" type="date"></label>
+          <label>Срок по<input id="exec-to" type="date"></label>
+        </div></details>
+      </div>
+    </details>
   </header>
   <p id="exec-status" role="status" aria-live="polite"></p>
   <div id="exec-content" hidden>
-    <section aria-label="Сводка поручений" id="exec-kpis" class="exec-kpis"></section>
-    <section aria-labelledby="exec-areas-title">
-      <h2 id="exec-areas-title">Сводка по управлениям</h2>
-      <div id="exec-areas" class="exec-areas"></div>
-    </section>
+    <section aria-labelledby="exec-priority-title"><h2 id="exec-priority-title" class="sr-only">Просрочки</h2><div id="exec-kpis" class="exec-kpis"></div></section>
     <section aria-labelledby="exec-list-title">
-      <h2 id="exec-list-title">Поручения <span id="exec-count" aria-live="polite"></span></h2>
-      <div class="exec-filters">
-        <label>Управление<select id="exec-unit"></select></label>
-        <label>Исполнитель<select id="exec-employee"></select></label>
-        <label>Показатель<select id="exec-filter"></select></label>
-        <label>Срок с<input id="exec-from" type="date"></label>
-        <label>Срок по<input id="exec-to" type="date"></label>
-        <label>Поиск<input id="exec-search" type="search" placeholder="По названию поручения"></label>
+      <div class="exec-list-bar">
+        <h2 id="exec-list-title" tabindex="-1"><button type="button" id="exec-register-toggle" aria-expanded="true" aria-controls="exec-register"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m3.5 6 4.5 4 4.5-4"/></svg> Поручения <span id="exec-count" aria-live="polite"></span></button></h2>
+        <div class="exec-list-tools">
+          <button type="button" id="exec-areas-toggle" aria-expanded="false" aria-controls="exec-areas-panel">По управлениям</button>
+          <button type="button" id="exec-search-toggle" aria-label="Поиск поручений" title="Поиск поручений" aria-expanded="false" aria-controls="exec-search-panel"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="5.8"/><path d="m15 15 4 4"/></svg></button>
+        </div>
       </div>
+      <aside id="exec-brief" aria-labelledby="exec-brief-title" hidden>
+        <h3 id="exec-brief-title">В первую очередь</h3>
+        <div id="exec-brief-rows"></div>
+        <button type="button" id="exec-brief-all">Развернуть список <span aria-hidden="true">↓</span></button>
+      </aside>
+      <div id="exec-register">
+      <div id="exec-areas-panel" hidden>
+        <p class="exec-area-caption">Просроченные поручения по ТУ, без фильтров</p>
+        <div id="exec-areas" class="exec-areas"></div>
+      </div>
+      <div id="exec-applied" class="exec-applied" hidden><span id="exec-scope" role="status"></span><button type="button" id="exec-reset">Сбросить</button></div>
+      <div id="exec-search-panel" hidden><label class="exec-search-lead">Поиск<input id="exec-search" type="search" placeholder="Поручение, ТУ или исполнитель"></label></div>
       <p id="exec-empty" hidden>По выбранным условиям поручений нет.</p>
       <div class="exec-list" id="exec-list"></div>
+      </div>
     </section>
   </div>
 </main>

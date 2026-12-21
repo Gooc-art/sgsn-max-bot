@@ -11,6 +11,7 @@
     ["all", "Все поручения"], ["active", "В работе"], ["review", "На проверке", "review"],
     ["overdue", "Просрочено поручений", "risk"], ["reports", "Просрочено отчётов", "risk"], ["closed", "Закрыто", "done"],
   ];
+  const dashboardOrder = ["overdue", "reports"];
   const number = new Intl.NumberFormat("ru");
   const stamp = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short", timeZone: "Asia/Yekaterinburg" });
   const str = value => typeof value === "string" ? value : "";
@@ -49,12 +50,14 @@
   };
   const makeCard = (task,today) => {
     const details = el("details",undefined,"exec-task");
-    const summary = el("summary",str(task.title) || "Поручение");
+    const summary = el("summary",undefined,"exec-row");
+    summary.append(el("span",str(task.title)||"Поручение","exec-row-title"));
+    const meta=[str(task.unit),str(task.employee),day(task.due)?"до "+day(task.due):""].filter(Boolean).join(" · ");
+    if(meta) summary.append(el("span",meta,"exec-row-meta"));
     const tone = lateTask(task,today) ? " exec-risk" : isReview(task) ? " exec-review" : task.state === "Закрыто" ? " exec-done" : "";
     summary.append(el("span",taskStatus(task,today),"exec-state"+tone));
     details.append(summary);
     facts(details, [
-      ["Подразделение", str(task.unit)], ["Исполнитель", str(task.employee)], ["Срок", day(task.due)],
       ["Поставлено", day(task.issued)], ["Ожидаемый результат", str(task.expected)], ["Комментарий исполнителя", str(task.comment)],
     ]);
     const history=el("section",undefined,"exec-reports");
@@ -107,25 +110,59 @@
         && (!from.value || (day(t.due) && t.due >= from.value))
         && (!to.value || (day(t.due) && t.due <= to.value))
         && (!phrase || [t.title,t.unit,t.employee].some(v=>str(v).toLocaleLowerCase("ru").includes(phrase))));
-      get("kpis").replaceChildren(...labels.map(([key,title,tone])=>{
+      const focused=document.activeElement;
+      const metricFocus=focused?.dataset.metric;
+      const unitFocus=focused?.dataset.unit;
+      get("kpis").replaceChildren(...dashboardOrder.map(metric => labels.find(([key]) => key === metric)).map(([key,title,tone])=>{
         const b=el("button",undefined,"exec-kpi");
-        b.type="button"; b.dataset.tone=tone||"neutral";
+        b.type="button"; b.dataset.tone=tone||"neutral"; b.dataset.metric=key;
         b.setAttribute("aria-pressed", String(filter.value === key));
         b.append(el("strong",number.format(count(filtered,key))),el("span",title));
-        b.onclick=()=>{filter.value=key;update();};
+        b.onclick=()=>{setRegister(true);filter.value=filter.value===key?"all":key;update();};
         return b;
       }));
-      get("areas").replaceChildren(...snapshot.areas.map(name => {
-        const areaTasks = snapshot.tasks.filter(task=>area(task.unit)===name);
-        const b=el("button",name,"exec-area");
-        b.type="button"; b.setAttribute("aria-pressed",String(unit.value===name));
-        b.append(el("small","Всего "+number.format(areaTasks.length)+" · просрочено "+number.format(count(areaTasks,"overdue"))));
-        b.onclick=()=>{unit.value=unit.value===name?"":name;update();};
-        return b;
+      const comparable=snapshot.areas.map(name => ({
+        name, late:count(snapshot.tasks.filter(task=>area(task.unit)===name),"overdue"),
       }));
+      const maxLate=Math.max(1,...comparable.map(item=>item.late));
+      const unitButtons=comparable.map(({name,late}) => {
+        const b=el("button",undefined,"exec-area");
+        b.type="button"; b.dataset.unit=name;
+        b.setAttribute("aria-pressed",String(unit.value===name));
+        const line=el("span",undefined,"exec-area-line");
+        line.append(el("span",name),el("strong",number.format(late)));
+        const track=el("span",undefined,"exec-track");
+        track.setAttribute("aria-hidden","true");
+        const fill=el("span"); fill.style.width=(100*late/maxLate)+"%";
+        track.append(fill); b.append(line,track);
+        b.onclick=()=>{
+          unit.value=unit.value===name?"":name;
+          setPanel("areas",false);
+          update();
+          get("list-title").focus();
+        };
+        return b;
+      });
+      get("areas").replaceChildren(...unitButtons);
+      const replacement=metricFocus ? [...get("kpis").children].find(b=>b.dataset.metric===metricFocus)
+        : unitFocus ? unitButtons.find(b=>b.dataset.unit===unitFocus) : null;
+      replacement?.focus({preventScroll:true});
       visible = filtered.filter(t => matches(t,filter.value,snapshot.today));
       get("count").textContent=number.format(visible.length);
       get("list").replaceChildren(...visible.map(t => makeCard(t,snapshot.today)));
+      renderBrief();
+      const scopes=[];
+      if(unit.value) scopes.push(unit.value);
+      if(employee.value) scopes.push(employee.value);
+      if(filter.value!=="all") scopes.push(labels.find(([k])=>k===filter.value)?.[1]||"Статус");
+      if(from.value) scopes.push("с "+day(from.value));
+      if(to.value) scopes.push("по "+day(to.value));
+      if(phrase) scopes.push("Поиск: "+search.value.trim());
+      get("applied").hidden=!scopes.length;
+      get("scope").textContent=scopes.join(" · ");
+      get("empty").textContent=from.value && to.value && from.value>to.value
+        ? "Начальная дата позже конечной. Измените период."
+        : !snapshot.tasks.length ? "Поручений пока нет." : "По выбранным условиям поручений нет.";
       get("empty").hidden=visible.length!==0;
       get("export").hidden=!snapshot.tasks.length;
     }
@@ -143,7 +180,11 @@
     }
     function clear() {
       snapshot=null; visible=[];
+      setRegister(true);
+      setPanel("areas",false); setPanel("search",false);
+      screen.querySelector(".exec-more").open=false;
       get("list").replaceChildren();
+      get("brief-rows").replaceChildren();
       get("areas").replaceChildren();
       get("kpis").replaceChildren();
       unit.replaceChildren();employee.replaceChildren();search.value="";from.value="";to.value="";
@@ -157,10 +198,10 @@
       get("open").setAttribute("aria-current",controls?"page":"false");
       if (controls) get("title").focus({preventScroll:true});
     }
-    async function open() {
-      show("execution");
+    async function open({refresh=false}={}) {
+      if (!refresh) show("execution");
       const id=++ticket;
-      clear();
+      if (!refresh) clear();
       const status=get("status");
       status.textContent="Загружаю поручения…";
       get("refresh").disabled=true;
@@ -168,8 +209,10 @@
         const response=await request("execution");
         if (id!==ticket) return;
         if (response.status===401) {
+          clear();
           status.textContent="Запуск устарел. Закройте мини-приложение и откройте его снова в MAX.";
         } else if (response.status===403) {
+          clear();
           permitted=false;
           get("open").hidden=true;
           status.textContent="Этот раздел доступен только руководителям с назначенным доступом.";
@@ -179,19 +222,80 @@
           render(data);
           permitted=true; get("open").hidden=false;
         } else {
-          status.textContent="Не удалось получить поручения из ДИТейбла. Попробуйте обновить позже.";
+          status.textContent=snapshot ? "Не удалось обновить. Показаны данные на указанное время." : "Не удалось получить поручения из ДИТейбла. Попробуйте обновить позже.";
         }
       } catch {
-        if(id===ticket) status.textContent="Не удалось загрузить поручения. Попробуйте обновить позже.";
+        if(id===ticket) status.textContent=snapshot ? "Не удалось обновить. Показаны данные на указанное время." : "Не удалось загрузить поручения. Попробуйте обновить позже.";
       } finally {
         if(id===ticket) get("refresh").disabled=false;
       }
     }
     get("back").onclick=()=>{++ticket;clear();show("okr");if(!permitted)nav.hidden=true;};
-    get("open").onclick=open;
-    get("refresh").onclick=open;
+    get("open").onclick=()=>open();
+    get("refresh").onclick=()=>open({refresh:true});
     [filter,unit,employee,from,to].forEach(input=>input.addEventListener("change",update));
     search.addEventListener("input", update);
+    const more=screen.querySelector(".exec-more");
+    document.addEventListener("click",event=>{
+      if(more.open && !more.contains(event.target)) more.open=false;
+    });
+    screen.addEventListener("keydown",event=>{
+      if(event.key==="Escape" && more.open){
+        more.open=false; more.querySelector("summary").focus();
+      }
+    });
+
+    function renderBrief(){
+      const today=snapshot.today;
+      const candidates=visible.flatMap((task,index)=>{
+        if(!active(task)) return [];
+        const taskLate=lateTask(task,today);
+        const firstReport=reports(task).filter(r=>lateReport(r,today)).map(r=>r.due).sort()[0];
+        if(!taskLate && !firstReport && !day(task.due)) return [];
+        const relevant=[taskLate ? task.due : "",firstReport].filter(Boolean).sort()[0]||task.due;
+        const reason=taskLate && firstReport ? "Поручение и отчёт просрочены" : taskLate ? "Поручение просрочено" : firstReport ? "Отчёт просрочен" : "Ближайший срок";
+        return [{task,index,relevant,reason,late:taskLate||Boolean(firstReport)}];
+      }).sort((a,b)=>a.relevant.localeCompare(b.relevant)||a.index-b.index).slice(0,2);
+      const buttons=candidates.map(({task,index,relevant,reason,late})=>{
+        const b=el("button",undefined,"exec-brief-row");b.type="button";
+        const text=el("span",undefined,"exec-brief-copy");
+        text.append(el("small",reason,late?"exec-brief-risk":""));
+        text.append(el("strong",str(task.title)||"Поручение"));
+        text.append(el("span",[str(task.unit), day(relevant)?"срок "+day(relevant):""].filter(Boolean).join(" · ")));
+        const arrow=el("span","›","exec-brief-arrow");arrow.setAttribute("aria-hidden","true");b.append(text,arrow);
+        b.onclick=()=>{
+          setRegister(true);
+          const card=get("list").children[index];
+          if(card){card.open=true;card.querySelector("summary").focus();}
+        };
+        return b;
+      });
+      get("brief-rows").replaceChildren(...(buttons.length?buttons:[el("p","В выбранном списке нет открытых поручений со сроком.")]));
+    }
+    get("brief-all").onclick=()=>{setRegister(true);get("register-toggle").focus();};
+    function setRegister(open){
+      get("register").hidden=!open;
+      get("brief").hidden=open;
+      get("register-toggle").setAttribute("aria-expanded",String(open));
+    }
+    get("register-toggle").onclick=()=>setRegister(get("register").hidden);
+    function setPanel(key,open){
+      get(key+"-panel").hidden=!open;
+      get(key+"-toggle").setAttribute("aria-expanded",String(open));
+    }
+    get("areas-toggle").onclick=()=>{const open=get("register").hidden||get("areas-panel").hidden;setRegister(true);setPanel("areas",open);};
+    get("search-toggle").onclick=()=>{
+      const open=get("register").hidden||get("search-panel").hidden;
+      setRegister(true);
+      setPanel("search",open);
+      if(open) search.focus();
+    };
+    get("reset").onclick=()=>{
+      unit.value=employee.value=search.value=from.value=to.value="";
+      filter.value="all";
+      update();
+      if(get("search-panel").hidden) get("list-title").focus(); else search.focus();
+    };
     get("export").onclick=()=>{
       if (!snapshot) return;
       const quote = value => {
