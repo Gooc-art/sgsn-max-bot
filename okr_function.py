@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import base64
+from datetime import date, datetime
 import binascii
 import json
 import os
+import re
 import time
 import urllib.request
 
@@ -48,6 +50,37 @@ def read_private_object(context, name, limit):
     return data
 
 
+EXECUTION_POLICY = "execution/viewers.json"
+EXECUTION_BOARD = "execution/manager-dashboard.json"
+EXECUTION_MAX_AGE = 150
+
+
+def execution_reply(view, context, user_id, now, cors):
+    try:
+        policy = json.loads(read_private_object(context, EXECUTION_POLICY, VIEWERS_MAX_BYTES))
+        stamp, ids = policy["updated_at"], policy["max_user_ids"]
+        if (type(stamp) is not int or not -15 <= now - stamp <= EXECUTION_MAX_AGE
+                or not isinstance(ids, list)
+                or not all(isinstance(uid, str) and re.fullmatch(r"[1-9][0-9]{0,18}", uid) for uid in ids)):
+            return reply(503, cors=cors)
+        if user_id not in ids:
+            return reply(403, cors=cors)
+        if view == "execution_access":
+            return reply(200, '{"type":"execution_access","allowed":true}', cors)
+        board = json.loads(read_private_object(context, EXECUTION_BOARD, MAX_SNAPSHOT_BYTES))
+        if (board.get("type") != "execution" or type(board.get("checked_at")) is not int
+                or board["checked_at"] != stamp or not isinstance(board.get("units"), list)
+                or not all(isinstance(unit, str) for unit in board["units"])
+                or not isinstance(board.get("tasks"), list) or not all(isinstance(task, dict) for task in board["tasks"])
+                or datetime.fromisoformat(board["updated_at"]).tzinfo is None
+                or date.fromisoformat(board["today"]).isoformat() != board["today"]):
+            return reply(503, cors=cors)
+        visible = {key: board[key] for key in ("type", "updated_at", "today", "units", "tasks")}
+        return reply(200, json.dumps(visible, ensure_ascii=False, allow_nan=False), cors)
+    except Exception:
+        return reply(503, cors=cors)
+
+
 def handler(event, context):
     headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items()}
     origin = headers.get("origin")
@@ -84,6 +117,10 @@ def handler(event, context):
         return reply(401, cors=cors)
     if user_id is None:
         return reply(401, cors=cors)
+    query = event.get("queryStringParameters")
+    view = query.get("view") if isinstance(query, dict) else None
+    if view in ("execution_access", "execution"):
+        return execution_reply(view, context, user_id, now, cors)
     try:
         policy = json.loads(read_private_object(context, VIEWERS_OBJECT, VIEWERS_MAX_BYTES))
         if type(policy["updated_at"]) is not int or not -60 <= now - policy["updated_at"] <= VIEWERS_MAX_AGE:

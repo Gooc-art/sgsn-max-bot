@@ -28,6 +28,7 @@ import assignment_creation
 import assignment_menu
 import assignment_reports
 import assignments
+import execution_dashboard
 from assignment_menu import Request as AssignmentRequest, control_buttons as assignment_control_buttons
 import case_search
 import case_tracking
@@ -2211,6 +2212,10 @@ def main() -> int:
         threading.Thread(
             target=okr_data.publish_viewers_forever, args=(okr_dashboard_viewer_ids,), daemon=True,
         ).start()
+    if execution_dashboard.enabled():
+        def dashboard_admitted():
+            return load_allowed_users() | {normalize_user_id(value) for value in ACCESS_ADMIN_USER_IDS}
+        threading.Thread(target=execution_dashboard.publish_forever, args=(dashboard_admitted,), daemon=True).start()
     if ditable.enabled():
         threading.Thread(target=ditable.sync_forever, daemon=True).start()
     elif google_sheets.enabled():

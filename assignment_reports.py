@@ -113,6 +113,10 @@ class Overview:
 
 def overview(client: ditable.Ditable, user_id: str) -> Overview:
     viewer, tasks = a.load(client, user_id)
+    return read_overview(client, viewer, tasks)
+
+
+def read_overview(client: ditable.Ditable, viewer: a.Viewer, tasks: list[a.Assignment]) -> Overview:
     grouped = {task.id: [] for task in tasks}
     by_id = {task.id: task for task in tasks}
     reports = {}

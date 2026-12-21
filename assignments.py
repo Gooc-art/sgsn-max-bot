@@ -177,6 +177,10 @@ def load_directory(client: ditable.Ditable, user_id: str) -> tuple[Viewer, dict[
 
 def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment]]:
     viewer, staff, units = load_directory(client, user_id)
+    return viewer, read_assignments(client, viewer, staff, units)
+
+
+def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, dict], units: dict[str, str]) -> list[Assignment]:
     participants = defaultdict(dict)
     conflict = set()
     if groups_enabled():
@@ -225,7 +229,7 @@ def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment
         if viewer.can_view(task):
             visible.append(task)
     visible.sort(key=lambda task: (task.state != ACTIVE, task.due or date.max.isoformat(), task.title.casefold()))
-    return viewer, visible
+    return visible
 
 
 def sync_employee_ids(client: ditable.Ditable, registrations: list[list[str]], admitted: set[str]) -> int:
