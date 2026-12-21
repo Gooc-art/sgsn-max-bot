@@ -41,7 +41,7 @@ def back(action: str = HOME) -> list[tuple[str, str]]:
 
 def control_buttons(user_id: str = "") -> Rows:
     buttons = [[(FILTERS["mine"], "assignments")]]
-    if any(a.manager_roles(user_id)):
+    if any(a.manager_roles(user_id)) or a.secretary_role(user_id):
         buttons += [[("➕ Дать поручение", creation.START)], [(FILTERS["team"], "assignments:team")]]
     buttons += [
         [(FILTERS["soon"], "assignments:soon"), (FILTERS["late"], "assignments:late")],
@@ -192,7 +192,7 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
     if task.comment:
         lines.append(f"\nКомментарий исполнителя\n{task.comment[:a.COMMENT_LIMIT]}")
     rows = []
-    if active and data.viewer.can_review(task):
+    if active and data.viewer.can_publish(task):
         if not task.published:
             rows.append([("📨 Опубликовать", f"assignments:publish:{task.id}")])
         else:
@@ -336,7 +336,7 @@ def response(client: ditable.Ditable, user_id: str, choice: Request, token: str)
         with a.UPDATE_LOCK:
             fresh = reports.overview(client, user_id)
             task = fresh.task(row_id)
-            if not fresh.viewer.can_review(task) or task.state != a.ACTIVE:
+            if not fresh.viewer.can_publish(task) or task.state != a.ACTIVE:
                 raise PermissionError
             if error := a.publication_error(task):
                 raise reports.WorkflowError(error)
@@ -352,7 +352,7 @@ def response(client: ditable.Ditable, user_id: str, choice: Request, token: str)
             [("📬 Доставка в MAX", f"assignments:delivery:{task.id}")], back(f"assignments:task:{task.id}")], ""
     if op == "delivery":
         task = data.task(row_id)
-        if not data.viewer.can_review(task):
+        if not data.viewer.can_publish(task):
             raise PermissionError
         directory = {row["_id"]: row for row in client.list_rows(a.EMPLOYEES)}
         people = task.participants

@@ -99,8 +99,10 @@ class Overview:
 
     def can_read_report(self, report: Report) -> bool:
         task = self.task(report.task_id)
-        if not task.participants or self.viewer.service_manager or self.viewer.can_review(task):
+        if self.viewer.service_manager or self.viewer.can_review(task):
             return True
+        if not task.participants:
+            return self.viewer.can_edit(task)
         participant = task.participant(self.viewer.employee_id)
         return bool(participant and (
             report.participant_id == participant.id or report.scope == SHARED

@@ -75,6 +75,7 @@ class AssignmentNoticesTest(unittest.TestCase):
         self.assertEqual(self.send.call_args.args[0], {"user_id": "20"})
         self.assertIn("Поручение изменилось", self.send.call_args.args[1])
         self.assertIn("23.01.2027", self.send.call_args.args[1])
+        self.assertIn("Прежний срок — 22.01.2027", self.send.call_args.args[1])
 
     def test_report_and_decision_are_routed_only_to_reviewer_and_author(self):
         self.task[a.PUBLICATION] = a.PUBLISHED

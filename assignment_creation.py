@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import sys
@@ -20,6 +21,8 @@ RESULT_LIMIT = 1500
 CANCEL = [("Отмена", "assignment_control")]
 NAV = [("← Назад", START + ":back"), *CANCEL]
 TASK_LIST = [("Поручения", "assignments")]
+ROLE_OPTIONS = {"responsible": "Ответственный", "executor": "Исполнитель", "coexecutor": assignments.COEXECUTOR}
+TEAM_LIMIT = 12
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,11 @@ class Draft:
     expected: str = ""
     interim: date | None = None
     confirmation: str = ""
+    group: bool = False
+    team: tuple[tuple[Employee, str], ...] = ()
+    mode: str = ""
+    reporter: str = ""
+    reviewer: str = ""
 
 
 Response = tuple[str, list[list[tuple[str, str]]], Draft | None]
@@ -65,14 +73,15 @@ def _date(value: str) -> date | None:
 
 def _employees(client: ditable.Ditable, user_id: str, draft: Draft | None) -> tuple[str, dict[str, Employee]]:
     viewer, staff, units = assignments.load_directory(client, user_id)
-    if not (viewer.service_manager or viewer.manager) or (draft and viewer.employee_id != draft.manager_id):
+    if not (viewer.service_manager or viewer.manager or viewer.secretary and assignments.groups_enabled()
+            ) or (draft and viewer.employee_id != draft.manager_id):
         raise PermissionError("Only a configured manager can issue an assignment")
     available = {}
     for row_id, row in staff.items():
         unit = units.get(assignments.one_link(row.get("Управление")), "")
         name = assignments.text(row, "ФИО")
         if (name and isinstance(row_id, str) and assignments.ROW_ID.fullmatch(row_id)
-                and viewer.can_manage(unit, row_id)):
+                and (viewer.can_manage(unit, row_id) or viewer.secretary and row_id != viewer.employee_id)):
             available[row_id] = Employee(row_id, name, unit)
     return viewer.employee_id, available
 
@@ -86,16 +95,21 @@ def _choose(client: ditable.Ditable, user_id: str, draft: Draft | None, action: 
     if not available:
         return "Нет сотрудников, которым ты можешь дать поручение.", [CANCEL], None
     if draft is None:
-        draft = Draft(user_id, manager_id)
+        draft = Draft(user_id, manager_id, group=assignments.groups_enabled())
     if action.startswith(START + ":employee:"):
         employee = available.get(action.removeprefix(START + ":employee:"))
         if employee is None:
             raise PermissionError("Assignee outside manager scope")
+        if draft.group:
+            if len(draft.team) >= TEAM_LIMIT or any(person.id == employee.id for person, _ in draft.team):
+                raise ValueError("Employee is already selected or the group is full")
+            return _prompt(replace(draft, step="role", employee=employee))
         return _prompt(replace(draft, step="title", employee=employee))
     if action == INPUT or action == START + ":clear":
         draft = replace(draft, query=_search_key(text) if action == INPUT else "")
     matches = sorted(
-        (person for person in available.values() if draft.query in _search_key(f"{person.name} {person.unit}")),
+        (person for person in available.values() if draft.query in _search_key(f"{person.name} {person.unit}")
+         and all(p.id != person.id for p, _ in draft.team)),
         key=lambda person: (person.name.casefold(), person.unit, person.id),
     )
     last = max(0, (len(matches) - 1) // PAGE_SIZE)
@@ -112,13 +126,32 @@ def _choose(client: ditable.Ditable, user_id: str, draft: Draft | None, action: 
                      if 0 <= index <= last])
     if draft.query:
         rows.append([("Все доступные сотрудники", START + ":clear")])
+    if draft.team:
+        message = f"Выбрано — {len(draft.team)}\n" + message
+        rows.append([("Продолжить с выбранными", START + ":team_done")])
+        rows.append([("Убрать последнего", START + ":undo")])
     return message, [*rows, CANCEL], draft
 
 
 def _prompt(draft: Draft, notice: str = "") -> Response:
     rows = []
-    if draft.step == "title":
-        message = f"Исполнитель — {draft.employee.label}.\nНапиши название поручения до {TITLE_LIMIT} символов."
+    if draft.step == "role":
+        message = f"Выберите роль сотрудника {draft.employee.name}."
+        rows.extend([[(label, f"{START}:role:{key}")] for key, label in ROLE_OPTIONS.items()])
+    elif draft.step == "mode":
+        message = "Как сотрудники будут сдавать итог?"
+        rows.extend([[(assignments.INDIVIDUAL, START + ":individual")], [(assignments.SHARED, START + ":shared")]])
+    elif draft.step == "reporter":
+        message = "Кто из выбранных сотрудников сдаст общий отчёт?"
+        rows.extend([[(person.name[:95], f"{START}:reporter:{person.id}")] for person, _ in draft.team])
+    elif draft.step == "reviewer":
+        message = ("Укажите MAX ID проверяющего из числа уполномоченных руководителей. "
+                   "Проверяющий должен быть в справочнике сотрудников.")
+        if any(assignments.manager_roles(draft.user_id)):
+            rows.append([("Я буду проверять", START + ":self_review")])
+    elif draft.step == "title":
+        message = (f"Участников — {len(draft.team)}.\n" if draft.group else f"Исполнитель — {draft.employee.label}.\n")
+        message += f"Напишите название поручения до {TITLE_LIMIT} символов."
     elif draft.step == "due":
         message = "Укажи срок исполнения в формате ДД.ММ.ГГГГ, начиная с сегодняшнего дня."
     elif draft.step == "expected":
@@ -130,11 +163,68 @@ def _prompt(draft: Draft, notice: str = "") -> Response:
         rows.append([("Без промежуточного отчёта", START + ":skip")])
     else:
         interim = draft.interim.strftime("%d.%m.%Y") if draft.interim else "не нужен"
-        message = (f"Проверь поручение\n\n{draft.title}\nИсполнитель — {draft.employee.label}\n"
+        people = "\n".join(f"{person.name} — {role}" + (" · сдаёт общий отчёт" if draft.reporter == person.id else "")
+                           for person, role in draft.team)
+        names = people + "\n" + draft.mode if draft.group else "Исполнитель — " + draft.employee.label
+        message = (f"Проверь поручение\n\n{draft.title}\n{names}\n"
                    f"Срок исполнения — {draft.due:%d.%m.%Y}\nПромежуточный отчёт — {interim}\n\n"
                    f"Ожидаемый результат\n{draft.expected}")
-        rows.append([("✅ Создать поручение", f"{START}:confirm:{draft.confirmation}")])
+        rows.append([("📨 Опубликовать" if draft.group else "✅ Создать поручение",
+                      f"{START}:confirm:{draft.confirmation}")])
     return (notice + "\n\n" if notice else "") + message, [*rows, NAV], draft
+
+
+def _reviewer_valid(client: ditable.Ditable, draft: Draft) -> bool:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", draft.reviewer) or not any(assignments.manager_roles(draft.reviewer)):
+        return False
+    rows = [row for row in client.list_rows(assignments.EMPLOYEES)
+            if assignments.text(row, assignments.MAX_ID) == draft.reviewer]
+    return len(rows) == 1 and all(person.id != rows[0]["_id"] for person, _ in draft.team)
+
+
+def _save_group(client: ditable.Ditable, draft: Draft, today: date) -> Response:
+    a = assignments
+    if not _reviewer_valid(client, draft):
+        return _prompt(replace(draft, step="reviewer"), "Проверьте MAX ID проверяющего.")
+    try:
+        task_id = client.append_linked_row(a.TASKS, {
+            "Поручение": draft.title, "Дата постановки": today.isoformat(), "Срок исполнения": draft.due.isoformat(),
+            "Ожидаемый результат": draft.expected, a.REPORT_MODE: draft.mode,
+            a.REVIEWER: draft.reviewer, a.AUTHOR: draft.user_id,
+        }, "Исполнитель", a.EMPLOYEES, draft.team[0][0].id)
+        participant_ids = {}
+        for person, role in draft.team:
+            participant_ids[person.id] = client.append_linked_row(a.PARTICIPANTS, {
+                "Назначение": f"{person.name} — {draft.title}", "Роль": role, a.PARTICIPANT_STATUS: a.ACTIVE,
+            }, "Поручение", a.TASKS, task_id, additional_links=(("Сотрудник", a.EMPLOYEES, person.id),))
+        if draft.mode == a.SHARED:
+            participant_link = os.environ.get("SGSN_ASSIGNMENTS_REPORTER_TARGET") == "participant"
+            client.link_empty_cell(a.TASKS, task_id, a.REPORTER, a.PARTICIPANTS if participant_link else a.EMPLOYEES,
+                                   participant_ids[draft.reporter] if participant_link else draft.reporter)
+        if draft.interim:
+            for person, role in draft.team:
+                scope = ("Общий отчёт" if person.id == draft.reporter else "Материалы участника") if draft.mode == a.SHARED else (
+                    "Материалы участника" if role == a.COEXECUTOR else "Личный отчёт")
+                client.append_linked_row(a.REPORTS, {
+                    "Название": f"Промежуточный отчёт — {draft.title}", "Вид": a.INTERIM,
+                    "Срок отчёта": draft.interim.isoformat(), "Проверка": a.WAITING, "Что сдаётся": scope,
+                }, "Поручение", a.TASKS, task_id, additional_links=(("Участник", a.PARTICIPANTS, participant_ids[person.id]),))
+        # A partial setup stays outside the active list and cannot notify staff.
+        client.update_rows(a.TASKS, [{"row_id": task_id, "row": {
+            "Состояние": a.ACTIVE, a.PROGRESS: a.ACTIVE, a.PUBLICATION: a.PUBLISHED,
+        }}])
+        _, visible = a.load(client, draft.user_id)
+        task = next((task for task in visible if task.id == task_id), None)
+        if (not task or not task.published or a.publication_error(task)
+                or {p.id for p in task.participants} != set(participant_ids.values())):
+            raise ditable.LinkedRowUncertain(task_id)
+    except Exception as error:
+        print(f"Group assignment publication failed: {type(error).__name__}", file=sys.stderr)
+        return "Публикация не подтверждена. Проверьте поручение в ДИТейбле перед повторной попыткой.", [TASK_LIST], None
+    return "Поручение опубликовано. Уведомления в очереди.", [
+        [("Открыть поручение", f"assignments:task:{task_id}")],
+        [("Доставка в MAX", f"assignments:delivery:{task_id}")], TASK_LIST,
+    ], None
 
 
 def _save(client: ditable.Ditable, draft: Draft, action: str) -> Response:
@@ -146,7 +236,8 @@ def _save(client: ditable.Ditable, draft: Draft, action: str) -> Response:
         # Consume this exact confirmation before any write, even on a timeout.
         draft.confirmation = ""
         _, available = _employees(client, draft.user_id, draft)
-        if not draft.employee or available.get(draft.employee.id) != draft.employee:
+        employees = [person for person, _ in draft.team] if draft.group else [draft.employee]
+        if not employees or any(not person or available.get(person.id) != person for person in employees):
             raise PermissionError("Assignee changed or no longer available")
         today = _today()
         if draft.due < today:
@@ -154,6 +245,8 @@ def _save(client: ditable.Ditable, draft: Draft, action: str) -> Response:
         if draft.interim and not today <= draft.interim < draft.due:
             return _prompt(replace(draft, step="expected" if today == draft.due else "interim"),
                            "Срок промежуточного отчёта уже прошёл.")
+        if draft.group:
+            return _save_group(client, draft, today)
         try:
             task_id = client.append_linked_row(assignments.TASKS, {
                 "Поручение": draft.title, "Дата постановки": today.isoformat(),
@@ -182,7 +275,7 @@ def _save(client: ditable.Ditable, draft: Draft, action: str) -> Response:
 
 
 def response(client: ditable.Ditable, user_id: str, action: str, text: str, draft: Draft | None) -> Response:
-    if not any(assignments.manager_roles(user_id)):
+    if not (any(assignments.manager_roles(user_id)) or assignments.secretary_role(user_id) and assignments.groups_enabled()):
         raise PermissionError("Only a configured manager can issue an assignment")
     if action == START:
         return _choose(client, user_id, None, action, "")
@@ -192,14 +285,44 @@ def response(client: ditable.Ditable, user_id: str, action: str, text: str, draf
         raise PermissionError("Draft belongs to another manager")
     text = text.strip()
     if draft.step == "choose":
+        if draft.group and action == START + ":undo":
+            draft = replace(draft, team=draft.team[:-1])
+        if draft.group and draft.team and action == START + ":team_done":
+            return _prompt(replace(draft, step="mode"))
         return _choose(client, user_id, draft, action, text)
     if action == START + ":back":
-        if draft.step == "title":
+        if draft.step == "mode" or draft.step == "role" or draft.step == "title" and not draft.group:
             return _choose(client, user_id, replace(draft, step="choose"), action, "")
-        previous = {"due": "title", "expected": "due", "interim": "expected", "confirm": "interim"}[draft.step]
+        previous = {"due": "title", "expected": "due", "interim": "expected", "confirm": "interim",
+                    "reporter": "mode", "reviewer": "mode", "title": "reviewer"}[draft.step]
         if previous == "interim" and draft.due <= _today():
             previous = "expected"
         return _prompt(replace(draft, step=previous, confirmation=""))
+    if draft.step == "role":
+        role = ROLE_OPTIONS.get(action.removeprefix(START + ":role:"))
+        if role:
+            return _choose(client, user_id, replace(draft, step="choose", query="",
+                           team=(*draft.team, (draft.employee, role))), START + ":clear", "")
+        return _prompt(draft)
+    if draft.step == "mode":
+        if action == START + ":individual":
+            if all(role == assignments.COEXECUTOR for _, role in draft.team):
+                return _prompt(draft, "Добавьте хотя бы одного исполнителя или ответственного.")
+            return _prompt(replace(draft, step="reviewer", mode=assignments.INDIVIDUAL, reporter=""))
+        if action == START + ":shared":
+            return _prompt(replace(draft, step="reporter", mode=assignments.SHARED))
+        return _prompt(draft)
+    if draft.step == "reporter":
+        person_id = action.removeprefix(START + ":reporter:")
+        if any(person.id == person_id for person, _ in draft.team):
+            return _prompt(replace(draft, step="reviewer", reporter=person_id))
+        return _prompt(draft)
+    if draft.step == "reviewer":
+        reviewer = user_id if action == START + ":self_review" else text if action == INPUT else ""
+        draft = replace(draft, reviewer=reviewer)
+        if _reviewer_valid(client, draft):
+            return _prompt(replace(draft, step="title"))
+        return _prompt(draft, "Проверьте MAX ID или выберите «Я буду проверять».")
     if draft.step == "confirm":
         if action.startswith(START + ":confirm:"):
             return _save(client, draft, action)

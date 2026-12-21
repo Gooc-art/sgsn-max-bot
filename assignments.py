@@ -28,6 +28,7 @@ REPORTER = "Кто сдаёт общий отчёт"
 PUBLICATION = "Рассылка в MAX"
 PUBLISHED = "Опубликовать"
 REVIEWER = "MAX ID проверяющего"
+AUTHOR = "MAX ID постановщика"
 INDIVIDUAL = "Каждый за свою часть"
 SHARED = "Один отчёт на всех"
 COEXECUTOR = "Соисполнитель"
@@ -90,6 +91,7 @@ class Assignment:
     published: bool = False
     reviewer: str = ""
     reviewer_invalid: bool = False
+    author: str = ""
 
     def participant(self, employee_id: str) -> Participant | None:
         return next((person for person in self.participants if person.employee_id == employee_id), None)
@@ -108,9 +110,18 @@ class Viewer:
     manager: bool
     service_manager: bool
     name: str = ""
+    secretary: bool = False
 
     def can_view(self, task: Assignment) -> bool:
-        return self.can_edit(task) or self.service_manager or self.can_review(task)
+        return self.can_edit(task) or self.service_manager or self.can_publish(task)
+
+    def can_publish(self, task: Assignment) -> bool:
+        if self.can_review(task):
+            return True
+        if task.author != self.employee_id:
+            return False
+        return (self.secretary or self.service_manager or self.manager and all(
+            self.can_manage(person.unit, person.employee_id) for person in task.participants))
 
     def can_review(self, task: Assignment) -> bool:
         if self.can_edit(task):
@@ -152,6 +163,10 @@ def manager_roles(user_id: str) -> tuple[bool, bool]:
     )
 
 
+def secretary_role(user_id: str) -> bool:
+    return user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_SECRETARY_IDS", ""))
+
+
 def one_link(value: object) -> str:
     if not isinstance(value, list) or len(value) != 1:
         return ""
@@ -186,7 +201,7 @@ def load_directory(client: ditable.Ditable, user_id: str) -> tuple[Viewer, dict[
 def make_viewer(employee: dict, units: dict[str, str], user_id: str) -> Viewer:
     return Viewer(
         employee["_id"], units.get(one_link(employee.get("Управление")), ""),
-        *manager_roles(user_id), text(employee, "ФИО"),
+        *manager_roles(user_id), text(employee, "ФИО"), secretary_role(user_id),
     )
 
 
@@ -257,6 +272,7 @@ def load_tasks(client: ditable.Ditable, staff: dict[str, dict], units: dict[str,
             reporter = next((person.employee_id for person in people if person.id == reporter), "")
         reviewer_id = text(row, REVIEWER)
         reviewer = by_max_id.get(reviewer_id, [])
+        author = by_max_id.get(text(row, AUTHOR), [])
         reviewer_invalid = bool(reviewer_id and (
             len(reviewer) != 1 or not any(manager_roles(reviewer_id))
             or reviewer[0] == employee_id or any(p.employee_id == reviewer[0] for p in people)
@@ -270,6 +286,7 @@ def load_tasks(client: ditable.Ditable, staff: dict[str, dict], units: dict[str,
             people, mode, reporter, invalid, title_source,
             published=text(row, PUBLICATION) == PUBLISHED,
             reviewer=reviewer[0] if len(reviewer) == 1 else "", reviewer_invalid=reviewer_invalid,
+            author=author[0] if len(author) == 1 else "",
         )
         visible.append(task)
     visible.sort(key=lambda task: (task.state != ACTIVE, task.due or date.max.isoformat(), task.title.casefold()))
@@ -369,6 +386,7 @@ def dashboard_launch(user_id: str, bot_token: str, tasks: list[Assignment]) -> s
         row.pop("participant_conflict")
         row.pop("reviewer")
         row.pop("reviewer_invalid")
+        row.pop("author")
         row.pop("published")
         row["participants"] = [{key: person[key] for key in ("name", "unit", "role", "due", "status")}
                                for person in row["participants"]]

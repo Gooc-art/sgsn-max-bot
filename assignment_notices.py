@@ -33,12 +33,13 @@ class Notice:
     action: str
     button: str
     revision: str = ""
+    due: str = ""
 
     def signature(self) -> str:
         if self.key.startswith("digest:"):
             return self.key
         value = "\n".join((self.text, self.action, self.revision))
-        return hashlib.sha256(value.encode()).hexdigest()
+        return hashlib.sha256(value.encode()).hexdigest() + (":" + self.due if self.due else "")
 
 
 def open_action(payload: str) -> str:
@@ -61,7 +62,7 @@ def recover() -> None:
         db.execute("UPDATE assignment_notices SET state='unknown' WHERE state='sending'")
 
 
-def claim(base: str, notice: Notice, user_id: str, now: int) -> tuple[bool, bool]:
+def claim(base: str, notice: Notice, user_id: str, now: int) -> tuple[bool, bool, str]:
     """Claim the current change before sending it. No retry after an ambiguous send."""
     signature = notice.signature()
     with employee_registry.database() as db:
@@ -73,13 +74,15 @@ def claim(base: str, notice: Notice, user_id: str, now: int) -> tuple[bool, bool
         ).fetchone()
         same_recipient = bool(row and row[0] == user_id)
         same = same_recipient and row[1] == signature
-        if same and (row[2] != "pending" or row[3] > now):
-            return False, False
+        if same and (row[2] not in {"pending", "blocked"} or row[3] > now):
+            return False, False, ""
         db.execute("""INSERT INTO assignment_notices VALUES (?, ?, ?, ?, ?, 'sending', ?)
                       ON CONFLICT(base, notice) DO UPDATE SET employee=excluded.employee,
                       user_id=excluded.user_id, signature=excluded.signature, state='sending', attempt=excluded.attempt""",
                    (base, notice.key, notice.employee_id, user_id, signature, now))
-        return True, bool(same_recipient and row[2] == "sent")
+        changed = bool(same_recipient and row[2] == "sent")
+        old_due = row[1].partition(":")[2] if changed and notice.due else ""
+        return True, changed, old_due
 
 
 def complete(base: str, notice: Notice, state: str, next_attempt: int = 0) -> None:
@@ -109,6 +112,18 @@ def delivery_label(base: str, task_id: str, employee_id: str, user_id: str) -> s
     return "Ожидает отправки"
 
 
+def block_unavailable(base: str, notice: Notice, user_id: str) -> None:
+    if not notice.key.startswith("assignment:"):
+        return
+    with employee_registry.database() as db:
+        _schema(db)
+        db.execute("""INSERT INTO assignment_notices VALUES (?, ?, ?, ?, ?, 'blocked', 0)
+                      ON CONFLICT(base, notice) DO UPDATE SET employee=excluded.employee,
+                      user_id=excluded.user_id, signature=excluded.signature, state='blocked', attempt=0
+                      WHERE assignment_notices.state IN ('blocked','pending') OR assignment_notices.user_id != excluded.user_id""",
+                   (base, notice.key, notice.employee_id, user_id, notice.signature()))
+
+
 def _people(task: a.Assignment):
     if task.participants:
         return task.participants
@@ -127,7 +142,7 @@ def _assignment(task: a.Assignment, person: a.Participant) -> Notice:
     if task.mode == a.SHARED:
         title += "\nСдайте общий отчёт." if task.reporter == person.employee_id else "\nПередайте материалы по своей части."
     return Notice(f"assignment:{task.id}:{person.employee_id}", task.id, person.employee_id,
-                  title, f"assignment_notice:task:{task.id}", "Открыть поручение")
+                  title, f"assignment_notice:task:{task.id}", "Открыть поручение", due=due)
 
 
 def _report_row(row: dict, task: a.Assignment):
@@ -148,8 +163,8 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
     ids = {key: a.text(row, a.MAX_ID) for key, row in staff.items()}
     duplicates = Counter(ids.values())
     users = {key: value for key, value in ids.items()
-             if value in admitted and re.fullmatch(r"[1-9][0-9]{0,18}", value) and duplicates[value] == 1}
-    viewers = {key: a.make_viewer(staff[key], units, uid) for key, uid in users.items()}
+             if re.fullmatch(r"[1-9][0-9]{0,18}", value) and duplicates[value] == 1}
+    viewers = {key: a.make_viewer(staff[key], units, uid) for key, uid in users.items() if uid in admitted}
     tasks = {task.id: task for task in a.load_tasks(client, staff, units) if task.published}
     active = {key: task for key, task in tasks.items() if task.state == a.ACTIVE and not a.publication_error(task)}
     if not tasks:
@@ -237,15 +252,21 @@ def deliver(client: ditable.Ditable, admitted: set[str], still_allowed, send, no
     notices, users = collect(client, admitted, now or datetime.now(a.TIMEZONE))
     for notice in notices:
         user_id = users.get(notice.employee_id)
-        if not user_id or not still_allowed({"user_id": user_id}):
+        if not user_id:
             continue
-        ok, changed = claim(client.base_uuid, notice, user_id, int(time.time()))
+        if not still_allowed({"user_id": user_id}):
+            block_unavailable(client.base_uuid, notice, user_id)
+            continue
+        ok, changed, old_due = claim(client.base_uuid, notice, user_id, int(time.time()))
         if not ok:
             continue
         text = notice.text.replace("Новое поручение", "Поручение изменилось", 1) if changed else notice.text
+        if old_due and old_due != notice.due:
+            text += "\nПрежний срок — " + a.format_day(old_due)
         try:
             response = send({"user_id": user_id}, text, [[(notice.button, notice.action)]])
-            state = "sent" if response.get("success") is not False and response.get("message") else "unknown"
+            accepted = response.get("message") or response.get("message_id") or response.get("mid")
+            state = "sent" if response.get("success") is not False and accepted else "unknown"
             complete(client.base_uuid, notice, state)
         except urllib.error.HTTPError as error:
             if error.code == 429:

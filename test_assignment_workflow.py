@@ -147,6 +147,29 @@ class AssignmentWorkflowTest(unittest.TestCase):
         self.assertIn("закрыто", self.decide(second["_id"], "accept"))
         self.assertEqual(self.task["Состояние"], a.CLOSED)
 
+    def test_secretary_can_publish_multiple_executors_without_permission_to_review(self):
+        self.group_fixture(a.INDIVIDUAL)
+        self.tables[a.EMPLOYEES].append({"_id": "secretary", "ФИО": "Секретарь", a.MAX_ID: "50"})
+        with patch.dict(os.environ, {"SGSN_ASSIGNMENTS_SECRETARY_IDS": "50"}):
+            start = self.step("new", "50")[2]
+            person = self.step("new:employee:person", "50", start)[2]
+            selected = self.step("new:role:executor", "50", person)[2]
+            second = self.step("new:employee:second", "50", selected)[2]
+            team = self.step("new:role:executor", "50", second)[2]
+            mode = self.step("new:team_done", "50", team)[2]
+            reviewer = self.step("new:individual", "50", mode)[2]
+            draft = self.step("new:input", "50", reviewer, "10")[2]
+            for value in ("Проверить два объекта", "05.02.2027", "Два акта"):
+                draft = self.step("new:input", "50", draft, value)[2]
+            draft = self.step("new:skip", "50", draft)[2]
+            reply = self.step("new:confirm:" + draft.confirmation, "50", draft)[0]
+            self.assertIn("опубликовано", reply)
+            _, own = a.load(self.client, "50")
+            task = next(item for item in own if item.id == "new1")
+            self.assertEqual(len(task.participants), 2)
+            self.assertFalse(a.load(self.client, "50")[0].can_review(task))
+            self.assertTrue(a.load(self.client, "10")[0].can_review(task))
+
     def test_group_shared_only_designated_executor_sends_the_common_report(self):
         self.group_fixture(a.SHARED)
         self.task[a.REPORTER] = link("person")

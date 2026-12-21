@@ -177,6 +177,34 @@ class Ditable:
         if not confirmed:
             raise LinkedRowUncertain(row_id)
 
+    def _add_relation(self, table: dict, row_id: str, link: dict, target: dict, target_row: str) -> None:
+        if self.gateway:
+            relation = {"table_id": table["_id"], "other_table_id": target["_id"],
+                        "other_rows_ids_map": {row_id: [target_row]}}
+        else:
+            relation = {"table_name": table["name"], "other_table_name": target["name"],
+                        "table_row_id": row_id, "other_table_row_id": target_row}
+        self.base_request("POST", "/links/", {"link_id": link["data"]["link_id"], **relation})
+
+    def link_empty_cell(self, table_name: str, row_id: str, field: str, target_name: str, target_row: str) -> None:
+        if not ROW_ID.fullmatch(row_id) or not ROW_ID.fullmatch(target_row):
+            raise ValueError("Invalid linked row ID")
+        tables = {t["name"]: t for t in self.base_request("GET", "/metadata/")["metadata"]["tables"]}
+        table, target = tables[table_name], tables[target_name]
+        link = next(c for c in table["columns"] if c["name"] == field)
+        data = link.get("data") or {}
+        if (link["type"] != "link" or data.get("is_multiple") or not data.get("link_id")
+                or data.get("table_id") != table["_id"] or data.get("other_table_id") != target["_id"]):
+            raise ValueError("The DITABLE single link does not match the requested tables")
+        if _cell(self._read_row(table_name, row_id), link):
+            raise ValueError("The link is already set")
+        self._read_row(target_name, target_row)
+        self._add_relation(table, row_id, link, target, target_row)
+        result = _cell(self._read_row(table_name, row_id), link)
+        item = result[0] if isinstance(result, list) and len(result) == 1 else None
+        if (item.get("row_id") if isinstance(item, dict) else item) != target_row:
+            raise LinkedRowUncertain(row_id)
+
     def append_linked_row(self, table_name: str, values: dict, link_column: str,
                           other_table: str, other_row_id: str, *,
                           additional_links: tuple[tuple[str, str, str], ...] = ()) -> str:
@@ -224,13 +252,7 @@ class Ditable:
 
         try:
             for link, target, target_row in relations:
-                if self.gateway:
-                    relation = {"table_id": table["_id"], "other_table_id": target["_id"],
-                                "other_rows_ids_map": {row_id: [target_row]}}
-                else:
-                    relation = {"table_name": table_name, "other_table_name": target["name"],
-                                "table_row_id": row_id, "other_table_row_id": target_row}
-                self.base_request("POST", "/links/", {"link_id": link["data"]["link_id"], **relation})
+                self._add_relation(table, row_id, link, target, target_row)
             read_linked()
         except Exception:
             self._discard_new_row(table_name, row_id)

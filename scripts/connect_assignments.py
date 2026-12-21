@@ -71,6 +71,7 @@ NOTICE_COLUMNS = {
         ]},
     },
     assignments.REVIEWER: {"column_type": "text"},
+    assignments.AUTHOR: {"column_type": "text"},
 }
 
 
@@ -321,7 +322,7 @@ def enable_notices() -> None:
             or not any(option["name"] == assignments.PUBLISHED
                        for option in (by_name[assignments.PUBLICATION].get("data") or {}).get("options", []))):
         raise SetupError("DiTable did not confirm the publication fields and option.")
-    print("::notice::The running bot's DiTable has both publication fields and the opt-in publication option.")
+    print("::notice::The running bot's DiTable has the publication fields and the opt-in publication option.")
     with employee_registry.database() as db:
         ready = db.execute("SELECT 1 FROM sqlite_master WHERE name='assignment_notices' AND type='table'").fetchone()
     if ready:
