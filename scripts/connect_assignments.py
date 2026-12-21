@@ -9,6 +9,7 @@ import re
 import subprocess
 import time
 import urllib.error
+from collections import Counter
 from pathlib import Path
 
 from connect_okr_storage import (
@@ -214,6 +215,49 @@ def probe(token: str) -> None:
         print(f"::notice::{table} / {field}: {'present' if field in tables[table] else 'missing'}.")
 
 
+def check_group_links(client: ditable.Ditable) -> None:
+    staff = {row["_id"]: assignments.text(row, assignments.MAX_ID)
+             for row in client.list_rows(assignments.EMPLOYEES)}
+    frequency = Counter(staff.values())
+    tasks = {row["_id"]: row for row in client.list_rows(assignments.TASKS)}
+    counts = Counter()
+    eligible = set()
+    for row in client.list_rows(assignments.PARTICIPANTS):
+        task = tasks.get(assignments.one_link(row.get("Поручение")))
+        person = assignments.one_link(row.get("Сотрудник"))
+        user_id = staff.get(person, "")
+        counts["rows"] += 1
+        if not task:
+            counts["task_link"] += 1
+        if person not in staff:
+            counts["worker_link"] += 1
+        elif not re.fullmatch(r"[1-9][0-9]{0,18}", user_id) or frequency[user_id] != 1:
+            counts["max_id"] += 1
+        if assignments.text(row, "Роль") not in assignments.ROLES:
+            counts["role"] += 1
+        if task:
+            if not assignments.text(task, "Поручение"):
+                counts["title"] += 1
+            if assignments.text(task, "Состояние") != assignments.ACTIVE:
+                counts["inactive"] += 1
+            if assignments.text(task, assignments.REPORT_MODE) not in {assignments.INDIVIDUAL, assignments.SHARED}:
+                counts["mode"] += 1
+            if (user_id and frequency[user_id] == 1 and assignments.text(task, "Поручение")
+                    and assignments.text(task, "Состояние") == assignments.ACTIVE
+                    and assignments.text(row, "Роль") in assignments.ROLES):
+                eligible.add(user_id)
+    print(f"::notice::Active tasks have {len(eligible)} participants with a unique linked MAX ID.")
+    if not eligible and counts["rows"]:
+        print("::notice::Participant diagnostics. " + ", ".join(
+            f"{label} = {counts[key]}" for key, label in [
+                ("task_link", "missing assignment"), ("worker_link", "missing employee"),
+                ("max_id", "missing or duplicate MAX ID"), ("role", "missing role"),
+                ("title", "missing title"), ("inactive", "assignment not in progress"),
+                ("mode", "report mode missing"),
+            ]
+        ) + ".")
+
+
 def check_running() -> None:
     env = service_environment()
     token = env.get(TOKEN_NAME, "").strip()
@@ -237,18 +281,7 @@ def check_running() -> None:
         client.list_rows(name)
     print(f"::notice::The running bot can read all {len(names)} assignments tables.")
     if reporter_target:
-        rows = client.list_rows(assignments.EMPLOYEES)
-        linked = {row["_id"]: assignments.text(row, assignments.MAX_ID) for row in rows}
-        active = {row["_id"] for row in client.list_rows(assignments.TASKS)
-                  if assignments.text(row, "Состояние") == assignments.ACTIVE and assignments.text(row, "Поручение")}
-        eligible = set()
-        for row in client.list_rows(assignments.PARTICIPANTS):
-            user_id = linked.get(assignments.one_link(row.get("Сотрудник")), "")
-            if (user_id and assignments.one_link(row.get("Поручение")) in active
-                    and assignments.text(row, "Роль") in assignments.ROLES
-                    and list(linked.values()).count(user_id) == 1):
-                eligible.add(user_id)
-        print(f"::notice::Active tasks have {len(eligible)} participants with a unique linked MAX ID.")
+        check_group_links(client)
 
 
 def connect(token: str) -> None:
