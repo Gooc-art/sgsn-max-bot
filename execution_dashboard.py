@@ -48,7 +48,8 @@ def projection(viewer, tasks, units, overview, stamp):
             report_items.append({"kind": clean(report.kind, 40), "scope": clean(report.scope, 50),
                 "participant": clean(person.name, 160) if person else "", "review": report.status,
                 "due": report.due, "submitted": report.submitted, "decided": report.decided})
-        output.append({"title": clean(task.title, 220), "unit": clean(task.unit, 160),
+        output.append({"title": clean(task.title, 220), "title_source": task.title_source,
+                       "unit": clean(task.unit, 160),
                        "employee": clean(task.employee, 160), "state": task.state,
                        "progress": clean(task.progress, 80), "mode": task.mode, "issued": task.issued,
                        "due": task.due, "participants": people, "reports": report_items})
@@ -57,13 +58,24 @@ def projection(viewer, tasks, units, overview, stamp):
             "units": units, "tasks": output}
 
 
+def organization_directory(units):
+    """Include standalone, parent and nested divisions from the pinned base."""
+    options = set()
+    for value in units.values():
+        parts = [piece.strip() for piece in value.split(" / ")]
+        if not parts or any(not piece for piece in parts):
+            continue
+        for depth in range(1, len(parts) + 1):
+            options.add(" / ".join(parts[:depth]))
+    return sorted(options, key=lambda value: (value.casefold(), value))
+
+
 def publish_once(admitted):
     if not enabled():
         return
     storage = okr_storage.configured_storage()
     token = assignments.configured_token()
     pinned = os.environ.get("SGSN_ASSIGNMENTS_EXPECTED_BASE_UUID", "").strip()
-    roots = [s.strip() for s in os.environ.get("SGSN_ASSIGNMENTS_EXECUTION_TU_NAMES", "").split("|") if s.strip()]
     allowed = okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_EXECUTION_VIEWER_IDS", ""))
     if storage is None or storage.bucket != assignments.PRIVATE_BUCKET:
         raise ValueError("Protected snapshot storage is not configured")
@@ -76,7 +88,7 @@ def publish_once(admitted):
     if not configured:
         deny_all()
         return
-    if not token or not pinned or not assignments.groups_enabled() or len(set(roots)) != 4 or len(roots) != 4:
+    if not token or not pinned or not assignments.groups_enabled():
         deny_all()
         raise ValueError("Assignments deployment settings are incomplete")
     client = ditable.Ditable(token)
@@ -90,19 +102,20 @@ def publish_once(admitted):
         deny_all()
         return
     units = {row["_id"]: assignments.text(row, "Название") for row in client.list_rows(assignments.UNITS)}
-    if not set(roots).issubset({name.split(" / ", 1)[0].strip() for name in units.values()}):
+    directory = organization_directory(units)
+    if not directory:
         deny_all()
-        raise ValueError("Approved territorial units not found")
+        raise ValueError("Organizational directory is empty")
     # This synthetic Viewer stays in the pure readers only; it cannot reach bot command handlers.
     viewer = assignments.Viewer("", "", False, True)
-    tasks = assignments.read_assignments(client, viewer, staff, units)
+    tasks = assignments.read_assignments(client, viewer, staff, units, display_source_result=True)
     report_data = assignment_reports.read_overview(client, viewer, tasks)
     audience = eligible(staff, set(allowed), set(admitted()))
     if not audience:
         deny_all()
         return
     stamp = datetime.now(assignments.TIMEZONE)
-    data = projection(viewer, tasks, roots, report_data, stamp)
+    data = projection(viewer, tasks, directory, report_data, stamp)
     put(BOARD, data, okr_data.MAX_SNAPSHOT_BYTES)
     put(VIEWERS, {"updated_at":data["checked_at"], "max_user_ids":audience}, POLICY_LIMIT)
 

@@ -83,6 +83,7 @@ class Assignment:
     mode: str = ""
     reporter: str = ""
     participant_conflict: bool = False
+    title_source: str = "title"
 
     def participant(self, employee_id: str) -> Participant | None:
         return next((person for person in self.participants if person.employee_id == employee_id), None)
@@ -180,7 +181,8 @@ def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment
     return viewer, read_assignments(client, viewer, staff, units)
 
 
-def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, dict], units: dict[str, str]) -> list[Assignment]:
+def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, dict], units: dict[str, str],
+                     *, display_source_result: bool = False) -> list[Assignment]:
     participants = defaultdict(dict)
     conflict = set()
     if groups_enabled():
@@ -211,8 +213,19 @@ def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, d
         invalid = row_id in conflict or bool(people and mode not in {INDIVIDUAL, SHARED})
         if mode or people or row_id in conflict:
             employee_id = ""
-        if (not ROW_ID.fullmatch(row_id) or not title or state not in {ACTIVE, CLOSED, CANCELLED}
-                or not people and employee_id not in staff and not mode and not invalid):
+        expected = text(row, "Ожидаемый результат")
+        issued = iso_day(row, "Дата постановки")
+        due = iso_day(row, "Срок исполнения")
+        title_source = "title"
+        routable = bool(people or employee_id in staff or mode or invalid)
+        # Only the read-only service dashboard may display an existing,
+        # assigned row by its source result when its title cell is empty.
+        # This does not mutate DiTable or enable any assignment actions.
+        if (not title and display_source_result and viewer.service_manager
+                and expected and (people or employee_id in staff)):
+            title = expected
+            title_source = "expected"
+        if not ROW_ID.fullmatch(row_id) or not title or state not in {ACTIVE, CLOSED, CANCELLED} or not routable:
             continue
         owner = staff.get(employee_id, {})
         reporter = one_link(row.get(REPORTER))
@@ -222,9 +235,9 @@ def read_assignments(client: ditable.Ditable, viewer: Viewer, staff: dict[str, d
             row_id, title, employee_id, ", ".join(person.name for person in people) or text(owner, "ФИО"),
             (people[0].unit if people and all(person.unit == people[0].unit for person in people) else
              "Несколько подразделений" if people else units.get(one_link(owner.get("Управление")), "")),
-            iso_day(row, "Дата постановки"), iso_day(row, "Срок исполнения"), text(row, "Ожидаемый результат"),
+            issued, due, expected,
             state, text(row, PROGRESS) or ACTIVE, text(row, COMMENT),
-            people, mode, reporter, invalid,
+            people, mode, reporter, invalid, title_source,
         )
         if viewer.can_view(task):
             visible.append(task)
