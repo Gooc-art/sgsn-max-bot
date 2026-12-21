@@ -1,0 +1,67 @@
+name: Private dashboard readiness checks
+on:
+  push:
+    branches: [ops/max-board-readiness]
+jobs:
+  inspect:
+    runs-on: self-hosted
+    permissions:
+      contents: read
+    timeout-minutes: 3
+    steps:
+      - run: test "$RUNNER_NAME" = "BOTSGSN-sgsn-max-bot"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          set -eu
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          PYTHONPATH="$PWD/scripts" /usr/bin/python3 -B - <<'PY'
+          from dataclasses import replace
+          import collections,json,os,re,subprocess,time,urllib.request,urllib.error
+          from unittest.mock import patch
+          import okr_function,okr_storage,okr_data,execution_dashboard
+          from scripts.connect_okr_storage import service_environment
+          live=service_environment()
+          for k in ("SGSN_OKR_S3_BUCKET","SGSN_OKR_S3_ACCESS_KEY","SGSN_OKR_S3_SECRET_KEY","SGSN_ASSIGNMENTS_EXECUTION_ENABLED"):
+              if k in live: os.environ[k]=live[k]
+          print("worker_enabled",execution_dashboard.enabled())
+          disk=subprocess.run(["git","-C",os.path.expanduser("~/sgsn-max-bot"),"rev-parse","HEAD"],capture_output=True,text=True)
+          print("prod_deployed_worker",disk.returncode==0 and disk.stdout.strip()=="79bb753c40a146ff8cc272bed2ed6e842bbf2d07")
+          cmd=["journalctl","--user","-u","sgsn-max-bot.service","--since","12 minutes ago","--no-pager","-o","cat"]
+          logs=subprocess.run(cmd,capture_output=True,text=True)
+          classes=collections.Counter(re.findall(r"^Assignment dashboard refresh: ([A-Za-z_]{1,60})$",logs.stdout,re.M))
+          print("worker_log",logs.returncode,{k:n for k,n in classes.items() if k.endswith("Error") or k in ("Timeout","Exception")})
+          storage=okr_storage.configured_storage()
+          if storage is None or storage.bucket!="sgsnsudservice-data":
+              raise SystemExit("Protected storage settings unavailable")
+          def read(_,path,limit):
+              obj=replace(storage,object_key=path)
+              opener=urllib.request.build_opener(okr_data.NoRedirect())
+              try:
+                  with opener.open(obj.url+"?"+okr_storage.signed_read_query(obj),timeout=8) as response:
+                      data=response.read(limit+1)
+                      if len(data)>limit: raise ValueError("Too many bytes")
+                      return data
+              except urllib.error.HTTPError as error:
+                  print("storage_read_status",error.code)
+                  raise
+              except Exception as error:
+                  print("storage_read_error",type(error).__name__)
+                  raise
+          try:
+              pol=json.loads(read(None,execution_dashboard.VIEWERS,65536))
+              board=json.loads(read(None,execution_dashboard.BOARD,okr_data.MAX_SNAPSHOT_BYTES))
+          except Exception:
+              raise SystemExit("Snapshot inspection unavailable")
+          now=int(time.time())
+          print("policy_fresh",type(pol.get("updated_at")) is int and -15<=now-pol["updated_at"]<=150)
+          print("board_matches_policy",pol.get("updated_at")==board.get("checked_at"))
+          print("board_contains_tasks",bool(board.get("tasks")))
+          ids=pol.get("max_user_ids",[])
+          print("single_viewer",len(ids)==1)
+          if len(ids)==1:
+              with patch.object(okr_function,"read_private_object",read):
+                  print("projected_reply_status",okr_function.execution_reply("execution",None,ids[0],int(time.time()),False)["statusCode"])
+          PY
