@@ -176,6 +176,7 @@ pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument | PdfMerge, list[int]]] 
 case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
 inspector_queue: queue.Queue[tuple[dict, Session, InspectorRequest]] = queue.Queue(maxsize=4)
 assignment_queue: queue.Queue[tuple[dict, Session, AssignmentRequest]] = queue.Queue(maxsize=12)
+assignment_registry_changed = threading.Event()
 CONSULTATION_BUTTONS = [[("🏠 Главное меню", "main")]]
 EMPLOYEE_ID_BUTTON = ("🪪 Получить ID", "employee_id")
 EMPLOYEE_CANCEL_BUTTONS = [[("❌ Отмена", "employee_cancel")]]
@@ -520,6 +521,7 @@ def handle_access_decision(target: dict, action: str, callback_id: str, source_m
         users = load_allowed_users()
         users.add(user_id)
         save_allowed_users(users)
+        assignment_registry_changed.set()
     text = f"Пользователь {user_id} {'разрешен' if allowed else 'отклонен'}."
     try:
         if allowed:
@@ -1141,6 +1143,20 @@ def assignment_worker() -> None:
             assignment_queue.task_done()
 
 
+def assignment_registry_worker() -> None:
+    client = ditable.Ditable(assignments.configured_token())
+    while True:
+        assignment_registry_changed.clear()
+        try:
+            admitted = load_allowed_users() | {normalize_user_id(item) for item in ACCESS_ADMIN_USER_IDS}
+            count = assignments.sync_employee_ids(client, employee_registry.registered_rows()[1:], admitted)
+            if count:
+                print(f"Assignments: synchronized MAX IDs for {count} employees", file=sys.stderr)
+        except Exception as error:
+            print(f"Assignments employee sync error: {type(error).__name__}", file=sys.stderr)
+        assignment_registry_changed.wait(60)
+
+
 def show_inspector_periods(target: dict, kind: str, year: int) -> None:
     periods = inspector_registry.periods(kind, year)
     options = [
@@ -1422,12 +1438,14 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
             return True
         sess.employee_input = ""
         show_menu(target, f"Список сохранён. Записей: {count}. Таблица сверки: /employees", main_buttons(target))
+        assignment_registry_changed.set()
     else:
         try:
             name = employee_registry.save_registration(user_id, text)
         except ValueError as error:
             sess.menu_message_id = message_id(send_text(target, str(error), EMPLOYEE_CANCEL_BUTTONS))
             return True
+        assignment_registry_changed.set()
         if is_allowed(target):
             buttons = main_buttons(target)
         else:
@@ -2221,6 +2239,7 @@ def main() -> int:
         threading.Thread(target=inspector_worker, daemon=True).start()
     if assignments.configured_token():
         threading.Thread(target=assignment_worker, daemon=True).start()
+        threading.Thread(target=assignment_registry_worker, daemon=True).start()
     threading.Thread(target=poll_worker, daemon=True).start()
     threading.Thread(target=vacation_reminder_worker, daemon=True).start()
     if okr_data.TOKEN_FILE.is_file():

@@ -8,11 +8,13 @@ import os
 import re
 import threading
 import urllib.request
+from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import ditable
+import employee_registry
 import okr_data
 import okr_storage
 
@@ -25,6 +27,7 @@ CANCELLED = "Отменено"
 READY = "Готово к проверке"
 PROGRESS = "Ход исполнения"
 COMMENT = "Комментарий исполнителя"
+MAX_ID = "Идентификатор МАКС"
 COMMENT_LIMIT = 1500
 TIMEZONE = ZoneInfo("Asia/Yekaterinburg")
 ROW_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
@@ -96,7 +99,7 @@ def iso_day(row: dict, field: str) -> str:
 
 def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment]]:
     staff = {row["_id"]: row for row in client.list_rows(EMPLOYEES)}
-    identities = [row for row in staff.values() if text(row, "Идентификатор МАКС") == user_id]
+    identities = [row for row in staff.values() if text(row, MAX_ID) == user_id]
     if not re.fullmatch(r"[1-9][0-9]{0,18}", user_id) or len(identities) != 1:
         raise PermissionError("MAX ID must identify exactly one employee in the assignments base")
     employee = identities[0]
@@ -124,6 +127,33 @@ def load(client: ditable.Ditable, user_id: str) -> tuple[Viewer, list[Assignment
             visible.append(task)
     visible.sort(key=lambda task: (task.state != ACTIVE, task.due or date.max.isoformat(), task.title.casefold()))
     return viewer, visible
+
+
+def sync_employee_ids(client: ditable.Ditable, registrations: list[list[str]], admitted: set[str]) -> int:
+    matches = [(employee_registry.name_key(name), user_id) for name, user_id, status in registrations
+               if status == "Совпало по ФИО" and user_id in admitted and re.fullmatch(r"[1-9][0-9]{0,18}", user_id)]
+    if not matches:
+        return 0
+    assigned = set()
+    by_name = defaultdict(list)
+    with UPDATE_LOCK:
+        for row in client.list_rows(EMPLOYEES):
+            by_name[employee_registry.name_key(" ".join(text(row, "ФИО").split()))].append(row)
+            if row.get(MAX_ID) is not None:
+                assigned.add(str(row[MAX_ID]).strip())
+        updates = []
+        for key, user_id in matches:
+            same_name = by_name.get(key, [])
+            if len(same_name) != 1 or user_id in assigned:
+                continue
+            row = same_name[0]
+            if row.get(MAX_ID) not in (None, "") or not ROW_ID.fullmatch(row["_id"]):
+                continue
+            updates.append({"row_id": row["_id"], "row": {MAX_ID: user_id}})
+            assigned.add(user_id)
+        if updates:
+            client.update_rows(EMPLOYEES, updates)
+    return len(updates)
 
 
 def change(client: ditable.Ditable, user_id: str, task_id: str, field: str, value: str) -> Assignment:

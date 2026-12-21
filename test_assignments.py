@@ -62,6 +62,26 @@ class AssignmentTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             a.load(self.client, "101")
 
+    def test_registration_fills_only_empty_unique_employee_rows_for_admitted_users(self):
+        self.rows[a.EMPLOYEES] += [
+            {"_id": "new", "ФИО": "Алёна  Соколова Ивановна"},
+            {"_id": "existing", "ФИО": "Занятая строка", a.MAX_ID: "400"},
+            {"_id": "duplicate-a", "ФИО": "Два совпадения"},
+            {"_id": "duplicate-b", "ФИО": "Два совпадения"},
+            {"_id": "used-id", "ФИО": "Другая строка"},
+            {"_id": "unapproved", "ФИО": "Новый сотрудник"},
+        ]
+        registrations = [[name, user_id, "Совпало по ФИО"] for name, user_id in (
+            ("Алена Соколова Ивановна", "500"), ("Занятая строка", "501"), ("Два совпадения", "502"),
+            ("Другая строка", "101"), ("Новый сотрудник", "503"),
+        )]
+        self.assertEqual(a.sync_employee_ids(self.client, registrations, {"500", "501", "502", "101"}), 1)
+        self.client.update_rows.assert_called_once_with(a.EMPLOYEES, [{"row_id": "new", "row": {a.MAX_ID: "500"}}])
+        next(row for row in self.rows[a.EMPLOYEES] if row["_id"] == "new")[a.MAX_ID] = "500"
+        self.client.update_rows.reset_mock()
+        self.assertEqual(a.sync_employee_ids(self.client, registrations, {"500", "501", "502", "101"}), 0)
+        self.client.update_rows.assert_not_called()
+
     def test_write_only_own_active_assignment_and_use_existing_row(self):
         for user, task in [("100", "one"), ("101", "two"), ("101", "closed")]:
             with self.assertRaises(PermissionError):
