@@ -150,6 +150,23 @@ def active_token_matches(token: str) -> bool:
     return hmac.compare_digest(service_environment().get(TOKEN_NAME, "").encode(), token.encode())
 
 
+def probe(token: str) -> None:
+    client = ditable.Ditable(token)
+    access = client.authenticate()
+    tables = table_fields(client)
+    names = [*FIELDS, "Участники поручений"]
+    missing = [name for name in names if name not in tables]
+    if missing:
+        raise SetupError("The token does not see these assignments tables: " + ", ".join(missing) + ".")
+    for name in names:
+        count = len(client.list_rows(name))
+        print(f"::notice::{name}: {count} rows")
+    print(f"::notice::Read-only token: {access.get('permission') in {'r', 'read', 'read-only'}}.")
+    for table, field in ((assignments.TASKS, "Кто сдаёт общий отчёт"),
+                         (assignments.REPORTS, "Участник"), (assignments.REPORTS, "Что сдаётся")):
+        print(f"::notice::{table} / {field}: {'present' if field in tables[table] else 'missing'}.")
+
+
 def check_running() -> None:
     env = service_environment()
     token = env.get(TOKEN_NAME, "").strip()
@@ -228,7 +245,10 @@ if __name__ == "__main__":
                 token = receive_transfer(envelope)
             if not re.fullmatch(r"[A-Za-z0-9._+/=-]+", token):
                 raise SetupError(f"Set {TOKEN_NAME} in GitHub Actions Secrets or use the one-time transfer.")
-            connect(token)
+            if os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_probe":
+                probe(token)
+            else:
+                connect(token)
     except SetupError as error:
         print(f"::error::{error}")
         raise SystemExit(1) from None
