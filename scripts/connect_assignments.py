@@ -30,6 +30,8 @@ ENV_FILE = okr_data.STATE_DIR / "assignments.env"
 TRANSFER_KEY = okr_data.STATE_DIR / "assignments-transfer.pem"
 TRANSFER_LIFETIME = 900
 DROP_IN = Path.home() / ".config" / "systemd" / "user" / f"{SERVICE}.d" / "zz-assignments.conf"
+# Load this specific base selection after the older execution dashboard environment.
+WORK_BASE_DROP_IN = DROP_IN.with_name("zzzz-sgsn-assignments-base.conf")
 FIELDS = {
     assignments.UNITS: {"Название": "text"},
     assignments.EMPLOYEES: {"ФИО": "text", "Управление": "link", assignments.MAX_ID: "text"},
@@ -383,9 +385,15 @@ def configure_form() -> None:
 def connect(token: str, *, checked=None, pin: str = "") -> None:
     client, already_linked, reporter_target = checked or check_base(token)
 
+    def loaded_settings() -> tuple[bool, bool, bool]:
+        live = service_environment()
+        return (hmac.compare_digest(live.get(TOKEN_NAME, "").encode(), token.encode()),
+                live.get(GROUPS_ENABLED) == str(int(bool(reporter_target)))
+                and live.get(REPORTER_TARGET, "") == reporter_target,
+                not pin or live.get(PIN_NAME) == pin)
+
     def connected() -> bool:
-        return (active_token_matches(token, reporter_target)
-                and (not pin or service_environment().get(PIN_NAME) == pin))
+        return all(loaded_settings())
 
     if connected():
         print("::notice::The running BOTSGSN service already has the assignments base token.")
@@ -395,7 +403,8 @@ def connect(token: str, *, checked=None, pin: str = "") -> None:
         (ENV_FILE, (f"{TOKEN_NAME}={token}\n{GROUPS_ENABLED}={int(bool(reporter_target))}\n"
                     f"{REPORTER_TARGET}={reporter_target}\n"
                     + (f"{PIN_NAME}={pin}\n" if pin else "")).encode(), "assignments environment file"),
-        (DROP_IN, b"[Service]\nEnvironmentFile=%h/.config/sgsn-max-bot/assignments.env\n", "assignments systemd drop-in"),
+        (WORK_BASE_DROP_IN if pin else DROP_IN,
+         b"[Service]\nEnvironmentFile=%h/.config/sgsn-max-bot/assignments.env\n", "assignments systemd drop-in"),
     )
     previous = {path: previous_content(path, label) for path, _, label in files}
     installed = []
@@ -413,6 +422,9 @@ def connect(token: str, *, checked=None, pin: str = "") -> None:
                 pass
             time.sleep(1)
         else:
+            token_ok, groups_ok, pin_ok = loaded_settings()
+            print(f"::warning::Loaded assignment settings. Token: {token_ok}; "
+                  f"group format: {groups_ok}; base binding: {pin_ok}.")
             raise SetupError("The running BOTSGSN service did not load the new assignments settings.")
     except Exception:
         for path in reversed(installed):
