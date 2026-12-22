@@ -501,6 +501,23 @@ def connect(token: str, *, checked=None, pin: str = "") -> None:
     verify_staff_readback(client, already_linked)
 
 
+def check_assignment_dashboard() -> None:
+    from connect_okr_storage import APP_URL, get
+    env = service_environment()
+    status, _, page = get(APP_URL, limit=900000)
+    if status != 200:
+        raise SetupError(f"The public dashboard page returned HTTP {status}.")
+    personal = b'assign_' in page and b'loadAssignments' in page and b'okr-object-storage' in page
+    print(f"::notice::Personal launch on published HTML: {personal}. "
+          f"Execution tab: {b'execution_access' in page}. "
+          f"Personal launch enabled on BOTSGSN: {env.get('SGSN_ASSIGNMENTS_DASHBOARD_ENABLED') == '1'}.")
+    print(f"::notice::Yandex deployment credential available: {bool(os.environ.get('SGSN_ASSIGNMENTS_DASHBOARD_IAM'))}. "
+          f"Private storage configured: {bool(env.get('SGSN_OKR_S3_ACCESS_KEY') and env.get('SGSN_OKR_S3_SECRET_KEY'))}. "
+          f"Mini-app username configured: {bool(env.get('SGSN_OKR_MAX_BOT_USERNAME'))}.")
+    print(f"::notice::Existing full-board allowlist size: "
+          f"{len(okr_data.allowed_viewers(env.get('SGSN_ASSIGNMENTS_EXECUTION_VIEWER_IDS', '')))}.")
+
+
 def approve_assigned_reviewers() -> None:
     a = assignments
     env = service_environment()
@@ -599,6 +616,8 @@ if __name__ == "__main__":
             enable_notices()
         elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_form":
             configure_form()
+        elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_dashboard_check":
+            check_assignment_dashboard()
         elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_reviewers":
             approve_assigned_reviewers()
         else:

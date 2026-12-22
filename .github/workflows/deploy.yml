@@ -8,7 +8,7 @@ on:
       okr_action:
         description: Check or connect OKR, DiTable assignments and the MAX mini-app
         type: choice
-        options: [check, connect, menu_check, menu_key, menu_publish, assignments_connect, assignments_key, assignments_check, assignments_probe, assignments_notices, assignments_form, assignments_switch, assignments_reviewers]
+        options: [check, connect, menu_check, menu_key, menu_publish, assignments_connect, assignments_key, assignments_check, assignments_probe, assignments_notices, assignments_form, assignments_switch, assignments_reviewers, assignments_dashboard_check]
         default: check
       assignments_envelope:
         description: One-time encrypted DiTable credential for BOTSGSN
@@ -89,6 +89,7 @@ jobs:
         if: startsWith(inputs.okr_action, 'assignments_')
         env:
           SGSN_ASSIGNMENTS_ACTION: ${{ inputs.okr_action }}
+          SGSN_ASSIGNMENTS_DASHBOARD_IAM: ${{ inputs.okr_action == 'assignments_dashboard_check' && secrets.SGSN_OKR_DEPLOY_IAM_TOKEN || '' }}
           SGSN_ASSIGNMENTS_DITABLE_API_TOKEN: ${{ inputs.okr_action == 'assignments_connect' && secrets.SGSN_ASSIGNMENTS_DITABLE_API_TOKEN || '' }}
           SGSN_ASSIGNMENTS_ENVELOPE: ${{ inputs.assignments_envelope }}
           SGSN_ASSIGNMENTS_REVIEWER_FINGERPRINTS: ${{ inputs.assignments_reviewer_fingerprints }}
