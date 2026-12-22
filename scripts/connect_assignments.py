@@ -444,6 +444,7 @@ def switch_work_base(token: str) -> None:
         raise SetupError("The live assignment base could not be identified.")
     target = ditable.Ditable(token)
     target.authenticate()
+    print("::notice::The new base token authenticated.")
     fields = table_fields(target)
     extra = {name: dict(columns) for name, columns in assignment_details.FIELDS.items()}
     extra[a.TASKS].update({a.FULL_TEXT: "long-text", "Срок промежуточного отчёта": "date",
@@ -459,9 +460,17 @@ def switch_work_base(token: str) -> None:
     if a.PUBLISHED not in {opt["name"] for opt in publication["data"]["options"]}:
         raise SetupError("The new base is missing the explicit publication option.")
 
+    print("::notice::The new assignment schema and staff links were confirmed.")
     old = ditable.Ditable(old_secret)
-    old.authenticate()
-    if old.base_uuid != target.base_uuid:
+    try:
+        old.authenticate()
+    except urllib.error.HTTPError as error:
+        if error.code not in {401, 403, 404}:
+            raise
+        # A retired base or revoked token already makes its assignments
+        # inaccessible in MAX. The explicit switch can restore service.
+        print(f"::warning::The previous DiTable token is no longer usable (HTTP {error.code}).")
+    if old.access_token and old.base_uuid != target.base_uuid:
         tasks = [row for row in old.list_rows(a.TASKS) if a.text(row, "Поручение")]
         open_published = [row for row in tasks if a.text(row, a.PUBLICATION) == a.PUBLISHED
                           and a.text(row, "Состояние") not in {a.CLOSED, a.CANCELLED}]
@@ -511,7 +520,12 @@ if __name__ == "__main__":
         print(f"::error::{error}")
         raise SystemExit(1) from None
     except urllib.error.HTTPError as error:
-        print(f"::error::DiTable returned HTTP {error.code} while connecting the assignments base.")
+        import traceback
+
+        frame = next((frame for frame in reversed(traceback.extract_tb(error.__traceback__))
+                      if frame.filename.endswith("connect_assignments.py") and frame.name != "<module>"), None)
+        stage = f" ({frame.name}, line {frame.lineno})" if frame else ""
+        print(f"::error::DiTable returned HTTP {error.code} while connecting the assignments base{stage}.")
         raise SystemExit(1) from None
     except Exception as error:
         print(f"::error::Assignments setup failed ({type(error).__name__}).")
