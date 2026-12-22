@@ -180,7 +180,7 @@ def synchronize(client: ditable.Ditable) -> tuple[int, int]:
                     updated += int(_backfill(client, task, people, staff, keys))
                 else:
                     updated += int(bool(_apply(client, task, by_task[task_id], staff, keys)))
-            except (ValueError, ditable.LinkedRowUncertain, HTTPError) as error:
+            except (ValueError, RuntimeError, HTTPError) as error:
                 blocked += 1
                 cause = error.__cause__ or error
                 frames = traceback.extract_tb(cause.__traceback__)

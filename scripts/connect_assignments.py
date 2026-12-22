@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import json
 import os
 import re
 import subprocess
@@ -499,6 +500,33 @@ def connect(token: str, *, checked=None, pin: str = "") -> None:
     verify_staff_readback(client, already_linked)
 
 
+def approve_assigned_reviewers() -> None:
+    a = assignments
+    env = service_environment()
+    allowed = set(os.environ.get("SGSN_ASSIGNMENTS_REVIEWER_FINGERPRINTS", "").split())
+    if not 1 <= len(allowed) <= 12 or any(not re.fullmatch(r"[a-f0-9]{64}", item) for item in allowed):
+        raise SetupError("Provide the approved reviewer identity fingerprints.")
+    client = ditable.Ditable(env.get(TOKEN_NAME, ""))
+    client.authenticate()
+    if client.base_uuid != env.get(PIN_NAME) or env.get(GROUPS_ENABLED) != "1":
+        raise SetupError("Reviewers require the verified group assignments base.")
+    staff = client.list_rows(a.EMPLOYEES)
+    matches = Counter(a.reviewer_fingerprint(a.text(row, "ФИО")) for row in staff)
+    if any(matches[item] != 1 for item in allowed):
+        raise SetupError(f"Only {sum(matches[item] == 1 for item in allowed)} of {len(allowed)} "
+                         "approved reviewers match one employee. Check the directory spelling.")
+    existing = previous_content(a.ASSIGNED_REVIEWERS, "assigned reviewer policy")
+    saved = json.loads(existing) if existing else []
+    if not isinstance(saved, list) or any(not isinstance(item, str) or not re.fullmatch(r"[a-f0-9]{64}", item)
+                                          for item in saved):
+        raise SetupError("The previous reviewer configuration could not be verified.")
+    write_private(a.ASSIGNED_REVIEWERS, json.dumps(sorted(set(saved) | allowed)).encode())
+    registered = sum(a.is_assigned_reviewer(a.text(row, a.MAX_ID), a.text(row, "ФИО"))
+                     for row in staff if a.reviewer_fingerprint(a.text(row, "ФИО")) in allowed)
+    print(f"::notice::Authorized {len(allowed)} reviewers only for assignments naming them. "
+          f"Confirmed linked MAX profiles: {registered}.")
+
+
 def switch_work_base(token: str) -> None:
     """Check both bases before attaching the new, imported assignment card."""
     import assignment_details
@@ -570,6 +598,8 @@ if __name__ == "__main__":
             enable_notices()
         elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_form":
             configure_form()
+        elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_reviewers":
+            approve_assigned_reviewers()
         else:
             token = os.environ.pop(TOKEN_NAME, "").strip()
             envelope = os.environ.pop("SGSN_ASSIGNMENTS_ENVELOPE", "")

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hmac
+import hashlib
+import json
 import os
 import re
 import threading
@@ -66,6 +68,7 @@ ROW_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
 PRIVATE_BUCKET = "sgsnsudservice-data"
 LAUNCH_PREFIX = "assign_"
 UPDATE_LOCK = threading.Lock()
+ASSIGNED_REVIEWERS = okr_data.STATE_DIR / "assignment-reviewers.json"
 
 
 @dataclass(frozen=True)
@@ -131,12 +134,13 @@ class Viewer:
     service_manager: bool
     name: str = ""
     secretary: bool = False
+    assigned_reviewer: bool = False
 
     def can_view(self, task: Assignment) -> bool:
-        return self.can_edit(task) or self.service_manager or self.can_publish(task)
+        return self.can_edit(task) or self.service_manager or self.can_publish(task) or self.can_review(task)
 
     def can_publish(self, task: Assignment) -> bool:
-        if self.can_review(task):
+        if (self.manager or self.service_manager) and self.can_review(task):
             return True
         if task.author != self.employee_id:
             return False
@@ -152,7 +156,9 @@ class Viewer:
         if task.reviewer_invalid:
             return False
         if task.reviewer:
-            return self.service_manager or self.manager and self.employee_id == task.reviewer
+            return self.service_manager or (
+                (self.manager or self.assigned_reviewer) and self.employee_id == task.reviewer
+            )
         people = (*task.participants, *task.former_participants)
         if people:
             return all(self.can_manage(person.unit, person.employee_id) for person in people)
@@ -192,6 +198,24 @@ def manager_roles(user_id: str) -> tuple[bool, bool]:
 
 def secretary_role(user_id: str) -> bool:
     return user_id in okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_SECRETARY_IDS", ""))
+
+
+def reviewer_fingerprint(name: str) -> str:
+    return hashlib.sha256(employee_registry.name_key(" ".join(name.split())).encode()).hexdigest()
+
+
+def is_assigned_reviewer(uid: str, name: str) -> bool:
+    if not uid or not name:
+        return False
+    try:
+        fingerprints = json.loads(ASSIGNED_REVIEWERS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(fingerprints, list) or reviewer_fingerprint(name) not in fingerprints:
+        return False
+    return any(user_id == uid and status == "Совпало по ФИО"
+               and reviewer_fingerprint(registered_name) == reviewer_fingerprint(name)
+               for registered_name, user_id, status in employee_registry.registered_rows()[1:])
 
 
 def one_link(value: object) -> str:
@@ -265,8 +289,12 @@ def _employee_reference(row: dict, link_field: str, id_field: str, staff: dict[s
 def resolve_reviewer(row: dict, staff: dict[str, dict], by_max_id: dict[str, list[str]],
                      members: set[str]) -> tuple[str, bool]:
     reviewer, invalid = _employee_reference(row, REVIEWER_LINK, REVIEWER, staff, by_max_id)
-    if reviewer and (reviewer in members or not any(manager_roles(text(staff[reviewer], MAX_ID)))):
-        return "", True
+    if reviewer:
+        employee = staff[reviewer]
+        uid = text(employee, MAX_ID)
+        scoped = one_link(row.get(REVIEWER_LINK)) == reviewer and is_assigned_reviewer(uid, text(employee, "ФИО"))
+        if reviewer in members or not (any(manager_roles(uid)) or scoped):
+            return "", True
     return reviewer, invalid
 
 
@@ -290,6 +318,7 @@ def make_viewer(employee: dict, units: dict[str, str], user_id: str) -> Viewer:
     return Viewer(
         employee["_id"], units.get(one_link(employee.get("Управление")), ""),
         *manager_roles(user_id), text(employee, "ФИО"), secretary_role(user_id),
+        is_assigned_reviewer(user_id, text(employee, "ФИО")),
     )
 
 
