@@ -162,7 +162,8 @@ class Ditable:
             except json.JSONDecodeError:
                 # The DiTable gateway may acknowledge a link POST without JSON.
                 # All link writers read the resulting relation before accepting it.
-                if method != "POST" or not path.endswith("/links/") or not 200 <= response.status < 300:
+                if (method not in {"POST", "PUT"} or not path.endswith(("/links/", "/batch-update-links/"))
+                        or not 200 <= response.status < 300):
                     raise
                 result = {}
         if not isinstance(result, dict) or result.get("error_message") or result.get("success") is False:
@@ -288,13 +289,20 @@ class Ditable:
         body = {**names, **link_id, "table_row_id": row_id, "other_table_row_id": target_row}
         legacy = f"/dtable-server/api/v1/dtables/{self.base_uuid}/links/"
         gateway = f"/api-gateway/api/v2/dtables/{self.base_uuid}/links/"
+        mapping = {"other_rows_ids_map": {row_id: [target_row]}}
+        ids = {"table_id": table["_id"], "other_table_id": target["_id"]}
         candidates = [
-            (gateway, {**names, **link_id, "other_rows_ids_map": {row_id: [target_row]}}),
-            (legacy, body),
+            ("POST", gateway, {**names, **link_id, **mapping}),
+            ("POST", legacy, body),
+            # PUT here addresses only the fresh draft's still-empty field.
+            ("PUT", gateway, {**ids, **link_id, **mapping}),
+            ("PUT", legacy, {**names, **link_id, "row_id": row_id, "other_rows_ids": [target_row]}),
+            ("PUT", legacy.replace("/links/", "/batch-update-links/"),
+             {**names, **link_id, "row_id_list": [row_id], **mapping}),
         ]
-        for path, data in candidates:
+        for method, path, data in candidates:
             try:
-                self.request("POST", path, self.access_token, data)
+                self.request(method, path, self.access_token, data)
             except urllib.error.HTTPError as error:
                 if error.code not in {400, 404, 405, 422}:
                     raise

@@ -305,6 +305,7 @@ def check_card_delivery(client: ditable.Ditable, env: dict[str, str]) -> None:
         counts["linked"] += len(task.participants) if task else 0
         counts["not_active"] += a.text(row, "Состояние") != a.ACTIVE
         counts["reviewer_invalid"] += a.resolve_reviewer(row, staff, max_ids, set(people))[1]
+        counts["reviewer_assigned_as_worker"] += a.one_link(row.get(a.REVIEWER_LINK)) in people
         counts["ready"] += bool(task and task.state == a.ACTIVE and not a.publication_error(task))
     logs = subprocess.run(
         ["journalctl", "--user", "-u", SERVICE, "--since", "4 minutes ago", "--no-pager", "-o", "cat"],
@@ -319,7 +320,7 @@ def check_card_delivery(client: ditable.Ditable, env: dict[str, str]) -> None:
     history = Counter(state for _, _, _, state in assignment_notices.recorded(client.base_uuid, "assignment:"))
     print("::notice::Published-card diagnostics: " + ", ".join(f"{key}={counts[key]}" for key in (
         "published", "selected", "linked", "role_conflict", "unknown_employee",
-        "inconsistent_roster_read", "not_active", "reviewer_invalid", "ready",
+        "inconsistent_roster_read", "not_active", "reviewer_invalid", "reviewer_assigned_as_worker", "ready",
     )) + ".")
     print("::notice::MAX assignment delivery: " + ", ".join(f"{key}={history[key]}" for key in (
         "sent", "failed", "blocked", "unknown", "pending", "sending",
