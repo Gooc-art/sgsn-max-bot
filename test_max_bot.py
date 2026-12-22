@@ -256,6 +256,7 @@ class MaxBotTest(unittest.TestCase):
             self.assertNotIn([("📋 Контроль исполнения", "assignment_control")], b.main_buttons(group))
             b.handle(target, "", "assignment_control", "control")
             self.assertEqual(show.call_args.args[1], "Контроль исполнения")
+            self.assertTrue(all(len(row) == 1 for row in show.call_args.args[2]))
             actions = [value for row in show.call_args.args[2] for _, value in row]
             self.assertEqual(actions, [
                 "assignments", "assignments:soon", "assignments:late", "assignments:pending",

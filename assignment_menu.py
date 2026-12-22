@@ -46,8 +46,10 @@ def control_buttons(user_id: str = "") -> Rows:
     if any(a.manager_roles(user_id)) or a.secretary_role(user_id):
         buttons += [[("➕ Дать поручение", creation.START)], [(FILTERS["team"], "assignments:team")]]
     buttons += [
-        [(FILTERS["soon"], "assignments:soon"), (FILTERS["late"], "assignments:late")],
-        [(FILTERS["pending"], "assignments:pending"), (FILTERS["revision"], "assignments:revision")],
+        [(FILTERS["soon"], "assignments:soon")],
+        [(FILTERS["late"], "assignments:late")],
+        [(FILTERS["pending"], "assignments:pending")],
+        [(FILTERS["revision"], "assignments:revision")],
         [(FILTERS["archive"], "assignments:archive")],
         [("📊 Дашборд поручений", "assignments:dashboard")],
         [("🏠 Главное меню", "main")],
