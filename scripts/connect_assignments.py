@@ -562,6 +562,24 @@ def check_assignment_dashboard() -> None:
     board = json.loads(raw)
     if board.get("type") != "execution" or not isinstance(board.get("tasks"), list):
         raise SetupError("Unexpected response from the execution dashboard.")
+    units = board.get("units", [])
+    sector_units = [unit for unit in units if isinstance(unit, str) and "цифровизац" in unit.casefold()]
+    sector_tasks = [
+        task for task in board["tasks"]
+        if any(isinstance(unit, str) and "цифровизац" in unit.casefold()
+               for unit in [task.get("unit"), *(person.get("unit") for person in task.get("participants", []))])
+    ]
+    script = re.search(rb'<script id="execution-js">([\s\S]*?)</script>', page)
+    ui = script.group(1).decode("utf-8") if script else ""
+    print(f"::notice::Execution directory: {len(units)} divisions, "
+          f"{len(sector_units)} digitization entries, {len(sector_tasks)} digitization assignments; "
+          f"{sum(task.get('state') == assignments.ACTIVE for task in sector_tasks)} active.")
+    if ui:
+        patterns = ("snapshot.areas", "data.units", "area(task.unit)", "departments",
+                    '["overdue",', 'setOptions(unit', 'filter.value=', 'цифровизац', 'подразделен', 'сектора')
+        lines = [line.strip() for line in ui.splitlines() if any(pattern in line for pattern in patterns)]
+        for index in range(0, min(len(lines), 32), 8):
+            print("::notice::Public execution UI: " + " | ".join(lines[index:index + 8])[:1600])
     print(f"::notice::Execution dashboard access equals bot access for {len(admitted)} users. "
           f"Full dashboard verified with {len(board['tasks'])} visible assignments, "
           "and MAX access outside the bot was denied.")
