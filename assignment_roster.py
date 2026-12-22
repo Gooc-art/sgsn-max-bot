@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import sys
+import traceback
+from urllib.error import HTTPError
 
 import assignments as a
 import ditable
@@ -177,6 +180,13 @@ def synchronize(client: ditable.Ditable) -> tuple[int, int]:
                     updated += int(_backfill(client, task, people, staff, keys))
                 else:
                     updated += int(bool(_apply(client, task, by_task[task_id], staff, keys)))
-            except (ValueError, ditable.LinkedRowUncertain):
+            except (ValueError, ditable.LinkedRowUncertain, HTTPError) as error:
                 blocked += 1
+                cause = error.__cause__ or error
+                frames = traceback.extract_tb(cause.__traceback__)
+                stages = [f"{frame.name}:{frame.lineno}" for frame in frames
+                          if frame.filename.endswith(("/ditable.py", "/assignment_roster.py"))]
+                status = f" HTTP {cause.code}" if isinstance(cause, HTTPError) else ""
+                print(f"Assignments roster blocked: {type(cause).__name__}{status} "
+                      + "/".join(stages), file=sys.stderr)
     return updated, blocked

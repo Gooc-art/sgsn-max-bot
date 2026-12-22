@@ -305,6 +305,16 @@ def check_card_delivery(client: ditable.Ditable, env: dict[str, str]) -> None:
         counts["not_active"] += a.text(row, "Состояние") != a.ACTIVE
         counts["reviewer_invalid"] += a.resolve_reviewer(row, staff, max_ids, set(people))[1]
         counts["ready"] += bool(task and task.state == a.ACTIVE and not a.publication_error(task))
+    logs = subprocess.run(
+        ["journalctl", "--user", "-u", SERVICE, "--since", "4 minutes ago", "--no-pager", "-o", "cat"],
+        text=True, capture_output=True, check=False,
+    )
+    roster_errors = {
+        line for line in logs.stdout.splitlines()
+        if re.fullmatch(r"Assignments roster blocked: [A-Za-z]+(?: HTTP [0-9]{3})? [a-z_0-9:/]*", line)
+    }
+    for line in sorted(roster_errors):
+        print(f"::notice::{line}")
     history = Counter(state for _, _, _, state in assignment_notices.recorded(client.base_uuid, "assignment:"))
     print("::notice::Published-card diagnostics: " + ", ".join(f"{key}={counts[key]}" for key in (
         "published", "selected", "linked", "role_conflict", "unknown_employee",
