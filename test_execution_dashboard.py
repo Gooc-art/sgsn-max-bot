@@ -64,9 +64,9 @@ class NewRoute(unittest.TestCase):
 
 
 class ReadOnlyProjection(unittest.TestCase):
-    def test_deduplicated_viewer_allowlist(self):
-        staff={"x":{a.MAX_ID:"123"},"y":{a.MAX_ID:"123"},"z":{a.MAX_ID:"456"},"w":{a.MAX_ID:"789"}}
-        self.assertEqual(d.eligible(staff,{"123","456","789","012"},{"123","456"}),["456"])
+    def test_every_admitted_max_user_is_eligible_even_without_an_employee_row(self):
+        self.assertEqual(d.eligible(["123", "123", "456", "789", "012", None, 234]),
+                         ["123", "456", "789"])
 
     def test_no_sensitive_fields_or_double_count(self):
         date=datetime.fromisoformat('2026-12-21T14:00:00+05:00')

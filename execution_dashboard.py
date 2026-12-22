@@ -1,5 +1,4 @@
-"""Read-only publication of the separate, explicitly admitted manager dashboard."""
-from collections import Counter
+"""Read-only publication of the execution dashboard for users admitted to the bot."""
 from dataclasses import replace
 from datetime import datetime
 import os
@@ -16,7 +15,7 @@ import okr_storage
 
 VIEWERS = "execution/viewers.json"
 BOARD = "execution/manager-dashboard.json"
-POLICY_LIMIT = 16384
+POLICY_LIMIT = 65536
 UID = re.compile(r"[1-9][0-9]{0,18}")
 DELAY = 60
 
@@ -25,9 +24,8 @@ def enabled() -> bool:
     return os.environ.get("SGSN_ASSIGNMENTS_EXECUTION_ENABLED") == "1"
 
 
-def eligible(staff, configured, admitted):
-    counts = Counter(assignments.text(row, assignments.MAX_ID) for row in staff.values())
-    return sorted(uid for uid in configured & admitted if UID.fullmatch(uid) and counts[uid] == 1)
+def eligible(admitted):
+    return sorted({uid for uid in admitted if isinstance(uid, str) and UID.fullmatch(uid)})
 
 
 def clean(value, size=384):
@@ -78,7 +76,6 @@ def publish_once(admitted):
     storage = okr_storage.configured_storage()
     token = assignments.configured_token()
     pinned = os.environ.get("SGSN_ASSIGNMENTS_EXPECTED_BASE_UUID", "").strip()
-    allowed = okr_data.allowed_viewers(os.environ.get("SGSN_ASSIGNMENTS_EXECUTION_VIEWER_IDS", ""))
     if storage is None or storage.bucket != assignments.PRIVATE_BUCKET:
         raise ValueError("Protected snapshot storage is not configured")
     opener = urllib.request.build_opener(okr_data.NoRedirect())
@@ -86,8 +83,7 @@ def publish_once(admitted):
         okr_storage.put_snapshot(replace(storage, object_key=key), value, limit, opener)
     def deny_all():
         put(VIEWERS, {"updated_at": int(time.time()), "max_user_ids": []}, POLICY_LIMIT)
-    configured = set(allowed) & set(admitted())
-    if not configured:
+    if not eligible(admitted()):
         deny_all()
         return
     if not token or not pinned or not assignments.groups_enabled():
@@ -99,20 +95,16 @@ def publish_once(admitted):
         deny_all()
         raise ValueError("Wrong assigned base")
     staff = {row["_id"]: row for row in client.list_rows(assignments.EMPLOYEES)}
-    audience = eligible(staff, configured, set(admitted()))
-    if not audience:
-        deny_all()
-        return
     units = {row["_id"]: assignments.text(row, "Название") for row in client.list_rows(assignments.UNITS)}
     directory = organization_directory(units)
     if not directory:
         deny_all()
         raise ValueError("Organizational directory is empty")
-    # This synthetic Viewer stays in the pure readers only; it cannot reach bot command handlers.
+    # The read-only board covers the service. Bot editing and review permissions stay separate.
     viewer = assignments.Viewer("", "", False, True)
     tasks = assignments.read_assignments(client, viewer, staff, units, display_source_result=True)
     report_data = assignment_reports.read_overview(client, viewer, tasks)
-    audience = eligible(staff, set(allowed), set(admitted()))
+    audience = eligible(admitted())
     if not audience:
         deny_all()
         return

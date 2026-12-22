@@ -502,20 +502,69 @@ def connect(token: str, *, checked=None, pin: str = "") -> None:
 
 
 def check_assignment_dashboard() -> None:
-    from connect_okr_storage import APP_URL, get
+    from connect_okr_storage import APP_URL, ORIGIN, get, signed_snapshot
+    from deploy_okr_menu import FUNCTION_URL, OPENER
+    from execution_dashboard import BOARD, POLICY_LIMIT, VIEWERS, eligible
+    import max_bot
+    import okr_storage
+    import urllib.parse
+    import urllib.request
+
     env = service_environment()
     status, _, page = get(APP_URL, limit=900000)
-    if status != 200:
-        raise SetupError(f"The public dashboard page returned HTTP {status}.")
-    personal = b'assign_' in page and b'loadAssignments' in page and b'okr-object-storage' in page
-    print(f"::notice::Personal launch on published HTML: {personal}. "
-          f"Execution tab: {b'execution_access' in page}. "
-          f"Personal launch enabled on BOTSGSN: {env.get('SGSN_ASSIGNMENTS_DASHBOARD_ENABLED') == '1'}.")
-    print(f"::notice::Yandex deployment credential available: {bool(os.environ.get('SGSN_ASSIGNMENTS_DASHBOARD_IAM'))}. "
-          f"Private storage configured: {bool(env.get('SGSN_OKR_S3_ACCESS_KEY') and env.get('SGSN_OKR_S3_SECRET_KEY'))}. "
-          f"Mini-app username configured: {bool(env.get('SGSN_OKR_MAX_BOT_USERNAME'))}.")
-    print(f"::notice::Existing full-board allowlist size: "
-          f"{len(okr_data.allowed_viewers(env.get('SGSN_ASSIGNMENTS_EXECUTION_VIEWER_IDS', '')))}.")
+    if status != 200 or b"execution_access" not in page:
+        raise SetupError("The live MAX mini-app does not expose the execution tab.")
+    if env.get("SGSN_ASSIGNMENTS_EXECUTION_ENABLED") != "1":
+        raise SetupError("The running bot is not publishing the execution dashboard.")
+    storage = okr_storage.Storage(
+        env["SGSN_OKR_S3_BUCKET"], env["SGSN_OKR_S3_ACCESS_KEY"], env["SGSN_OKR_S3_SECRET_KEY"], VIEWERS,
+    )
+    if storage.bucket != assignments.PRIVATE_BUCKET:
+        raise SetupError("The execution dashboard must use the private bucket.")
+    status, _, raw = signed_snapshot(storage)
+    if status != 200 or len(raw) > POLICY_LIMIT:
+        raise SetupError(f"Execution dashboard policy returned HTTP {status}.")
+    policy = json.loads(raw)
+    bot_admin_ids = env.get("SGSN_ACCESS_ADMIN_USER_IDS", env.get("SUD_ADMIN_USER_IDS", "23325864"))
+    admitted = eligible(max_bot.load_allowed_users() | {value.strip() for value in bot_admin_ids.split(",")})
+    if policy.get("max_user_ids") != admitted or not admitted:
+        raise SetupError("The published execution dashboard audience differs from the bot access list.")
+    if type(policy.get("updated_at")) is not int or not -15 <= time.time() - policy["updated_at"] <= 150:
+        raise SetupError("The dashboard access list is stale.")
+    if get(f"https://storage.yandexcloud.net/{storage.bucket}/{BOARD}")[0] not in {403, 404}:
+        raise SetupError("The execution board is accessible without private storage credentials.")
+    bot_token = env.get("MAX_TOKEN", "")
+    if not bot_token:
+        raise SetupError("The running bot credential is missing.")
+    key = hmac.digest(b"WebAppData", bot_token.encode(), "sha256")
+
+    def request_view(view: str, user_id: str) -> tuple[int, bytes]:
+        fields = {"auth_date": str(int(time.time())), "user": json.dumps({"id": int(user_id)})}
+        canonical = "\n".join(f"{name}={value}" for name, value in sorted(fields.items()))
+        fields["hash"] = hmac.digest(key, canonical.encode(), "sha256").hex()
+        request = urllib.request.Request(
+            f"{FUNCTION_URL}?view={view}", data=urllib.parse.urlencode(fields).encode(),
+            headers={"Origin": ORIGIN, "Content-Type": "text/plain;charset=UTF-8"},
+        )
+        try:
+            with OPENER.open(request, timeout=12) as response:
+                return response.status, response.read(okr_data.MAX_SNAPSHOT_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            return error.code, b""
+
+    old = okr_data.allowed_viewers(env.get("SGSN_ASSIGNMENTS_EXECUTION_VIEWER_IDS", ""))
+    viewer = next((uid for uid in admitted if uid not in old), admitted[0])
+    access, _ = request_view("execution_access", viewer)
+    board_status, raw = request_view("execution", viewer)
+    denied, _ = request_view("execution_access", "9223372036854775807")
+    if (access, board_status, denied) != (200, 200, 403):
+        raise SetupError(f"Live execution endpoint check returned HTTP {access}/{board_status}/{denied}.")
+    board = json.loads(raw)
+    if board.get("type") != "execution" or not isinstance(board.get("tasks"), list):
+        raise SetupError("Unexpected response from the execution dashboard.")
+    print(f"::notice::Execution dashboard access equals bot access for {len(admitted)} users. "
+          f"Full dashboard verified with {len(board['tasks'])} visible assignments, "
+          "and MAX access outside the bot was denied.")
 
 
 def approve_assigned_reviewers() -> None:
