@@ -304,7 +304,7 @@ def menu_edit_is_permanent(exc: Exception) -> bool:
     return any(part in text for part in ("wrong.author", "not found", "not_found", "404"))
 
 
-def show_menu(target: dict, text: str, buttons: KeyboardRows) -> None:
+def show_menu(target: dict, text: str, buttons: KeyboardRows) -> bool:
     with menu_lock:
         sess = sessions.setdefault(session_key(target), Session())
         body = {"text": text[:4000], "attachments": [keyboard(buttons)]}
@@ -314,20 +314,25 @@ def show_menu(target: dict, text: str, buttons: KeyboardRows) -> None:
                 if response.get("success") is False:
                     raise RuntimeError(response.get("message") or "menu edit failed")
                 time.sleep(0.55)
-                return
+                return True
             except Exception as exc:
                 if not menu_edit_is_permanent(exc):
                     print(f"menu edit error: {exc}", file=sys.stderr)
-                    return
+                    return False
                 sess.menu_message_id = None
-        sess.menu_message_id = message_id(send_text(target, text, buttons))
+        response = send_text(target, text, buttons)
+        if response.get("success") is False:
+            return False
+        sess.menu_message_id = message_id(response)
+        return bool(sess.menu_message_id)
 
 
-def safe_show_menu(target: dict, text: str, buttons: list[list[tuple[str, str]]]) -> None:
+def safe_show_menu(target: dict, text: str, buttons: KeyboardRows) -> bool:
     try:
-        show_menu(target, text, buttons)
+        return show_menu(target, text, buttons)
     except Exception as exc:
         print(f"menu send error: {exc}", file=sys.stderr)
+        return False
 
 
 def ask_consultant(target: dict, consultation: Consultation, text: str) -> None:
@@ -1060,10 +1065,12 @@ def run_assignment_request(target: dict, sess: Session, choice: AssignmentReques
         return
     pending = ""
     rows = [nav_buttons("assignment_control")]
+    opened = False
     try:
         message, rows, pending = assignment_response(
             ditable.Ditable(assignments.configured_token()), normalize_user_id(target["user_id"]), choice,
         )
+        opened = True
         if not pending and choice.action.startswith((
                 "assignments:publish:", "assignments:confirm:", "assignments:new:confirm:",
         )):
@@ -1078,11 +1085,16 @@ def run_assignment_request(target: dict, sess: Session, choice: AssignmentReques
     except Exception as error:
         print(f"Assignments error: {type(error).__name__}", file=sys.stderr)
         message = "Нет подтверждения от ДИТейбла. Проверьте поручение перед повторной попыткой."
+    obsolete = ""
     with menu_lock:
         if sess.assignment_request is choice and is_allowed(target):
             sess.assignment_pending = pending
             sess.assignment_request = None
-            safe_show_menu(target, message, rows)
+            displayed = safe_show_menu(target, message, rows)
+            if displayed and opened and choice.notice_message_id != sess.menu_message_id:
+                obsolete = choice.notice_message_id
+    if obsolete:
+        remove_or_resolve_message(obsolete, "Карточка открыта.")
 
 
 def assignment_worker() -> None:
@@ -1111,6 +1123,16 @@ def assignment_registry_worker() -> None:
         assignment_registry_changed.wait(60)
 
 
+def clean_previous_assignment_notice(base: str, user_id: str, notice: assignment_notices.Notice,
+                                      response: dict) -> None:
+    try:
+        mid = message_id(response)
+        if mid and (previous := assignment_notices.remember_message(base, user_id, notice, mid)):
+            remove_or_resolve_message(previous, "Уведомление обновлено.")
+    except Exception as error:
+        print(f"Assignments notice cleanup unavailable: {type(error).__name__}", file=sys.stderr)
+
+
 def assignment_notice_worker() -> None:
     client = ditable.Ditable(assignments.configured_token())
     assignment_notices.recover()
@@ -1127,7 +1149,7 @@ def assignment_notice_worker() -> None:
             print(f"Assignments details unavailable: {type(error).__name__}", file=sys.stderr)
         try:
             admitted = load_allowed_users() | {normalize_user_id(uid) for uid in ACCESS_ADMIN_USER_IDS}
-            assignment_notices.deliver(client, admitted, is_allowed, send_text)
+            assignment_notices.deliver(client, admitted, is_allowed, send_text, on_sent=clean_previous_assignment_notice)
         except Exception as error:
             print(f"Assignments notices unavailable: {type(error).__name__}", file=sys.stderr)
         assignment_notices_changed.wait(60)
@@ -1997,7 +2019,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
             # These transitions accept typed messages only, never callback-provided values.
             return
         choice = AssignmentRequest(action, text if assignment_input else "", pending,
-                                   tuple(target.get("_files", [])) if assignment_input else ())
+                                   tuple(target.get("_files", [])) if assignment_input else (),
+                                   source_message_id if notice_action else "")
         sess.assignment_pending = ""
         sess.assignment_request = choice
         try:

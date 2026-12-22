@@ -34,6 +34,7 @@ class Request:
     text: str
     pending: Pending = ""
     attachments: tuple[dict, ...] = ()
+    notice_message_id: str = ""
 
 
 def back(action: str = HOME) -> list[tuple[str, str]]:

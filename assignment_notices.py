@@ -253,7 +253,25 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
     return notices, users
 
 
-def deliver(client: ditable.Ditable, admitted: set[str], still_allowed, send, now: datetime | None = None) -> None:
+def remember_message(base: str, user_id: str, notice: Notice, mid: str) -> str:
+    """Replace the message for one report, assignment or digest in one personal chat."""
+    slot = (OPEN_LIST if notice.key.startswith("digest:") else notice.action
+            if notice.action != OPEN_LIST else f"assignment_notice:task:{notice.task_id}")
+    with employee_registry.database() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS assignment_notice_messages (
+            base TEXT NOT NULL, user_id TEXT NOT NULL, slot TEXT NOT NULL, mid TEXT NOT NULL,
+            PRIMARY KEY(base, user_id, slot))""")
+        db.execute("BEGIN IMMEDIATE")
+        old = db.execute("SELECT mid FROM assignment_notice_messages WHERE base=? AND user_id=? AND slot=?",
+                         (base, user_id, slot)).fetchone()
+        db.execute("""INSERT INTO assignment_notice_messages VALUES (?, ?, ?, ?)
+                      ON CONFLICT(base, user_id, slot) DO UPDATE SET mid=excluded.mid""",
+                   (base, user_id, slot, mid))
+    return old[0] if old and old[0] != mid else ""
+
+
+def deliver(client: ditable.Ditable, admitted: set[str], still_allowed, send,
+            now: datetime | None = None, *, on_sent=None) -> None:
     notices, users = collect(client, admitted, now or datetime.now(a.TIMEZONE))
     for notice in notices:
         user_id = users.get(notice.employee_id)
@@ -280,3 +298,6 @@ def deliver(client: ditable.Ditable, admitted: set[str], still_allowed, send, no
                 complete(client.base_uuid, notice, "failed" if 400 <= error.code < 500 else "unknown")
         except Exception:
             complete(client.base_uuid, notice, "unknown")
+        else:
+            if state == "sent" and on_sent:
+                on_sent(client.base_uuid, user_id, notice, response)

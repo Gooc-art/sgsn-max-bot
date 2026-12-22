@@ -151,3 +151,27 @@ class AssignmentNoticesTest(unittest.TestCase):
             work.reset_mock()
             bot.handle({"user_id": 10, "chat_id": 99}, "", "assignment_notice:report:r1", "notice-group-test", "another")
             work.put_nowait.assert_not_called()
+
+    def test_receipt_replaces_only_the_same_report_in_the_same_chat(self):
+        notice = n.Notice("decision:r1:e1", "t1", "e1", "Принят", "assignment_notice:report:r1", "Открыть")
+        n.remember_message("fixture", "10", notice, "first")
+        self.assertEqual(n.remember_message("fixture", "20", notice, "other-chat"), "")
+        newer = n.Notice("decision:r2:e1", "t1", "e1", "Принят", "assignment_notice:report:r2", "Открыть")
+        self.assertEqual(n.remember_message("fixture", "10", newer, "other-report"), "")
+        self.assertEqual(n.remember_message("fixture", "10", notice, "current"), "first")
+        self.assertEqual(n.remember_message("fixture", "10", notice, "current"), "")
+
+    def test_open_only_removes_notice_after_card_is_displayed(self):
+        for displayed in (True, False):
+            with self.subTest(displayed=displayed):
+                choice = bot.AssignmentRequest("assignments:report:r1", "", notice_message_id="notice")
+                sess = bot.Session(menu_message_id="menu", assignment_request=choice)
+                with (patch.object(bot, "is_allowed", return_value=True),
+                      patch.object(bot, "assignment_response", return_value=("Карточка", [], "")),
+                      patch.object(bot, "safe_show_menu", return_value=displayed),
+                      patch.object(bot, "remove_or_resolve_message") as remove):
+                    bot.run_assignment_request({"user_id": 10}, sess, choice)
+                    if displayed:
+                        remove.assert_called_once_with("notice", "Карточка открыта.")
+                    else:
+                        remove.assert_not_called()
