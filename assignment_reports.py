@@ -208,7 +208,7 @@ def begin(data: Overview, user_id: str, task_id: str, kind: str) -> Draft:
 def review(data: Overview, user_id: str, report_id: str, version: str, decision: str) -> Draft:
     report = data.report(report_id)
     task = data.task(report.task_id)
-    if (task.state != a.ACTIVE or task.participant_conflict or not data.viewer.can_review(task)
+    if (task.draft or task.state != a.ACTIVE or task.participant_conflict or not data.viewer.can_review(task)
             or not data.viewer.name or decision not in {a.ACCEPTED, a.REVISION}
             or report.kind not in {a.INTERIM, a.FINAL}):
         raise PermissionError
@@ -271,8 +271,8 @@ def _submit(client: ditable.Ditable, data: Overview, draft: Draft, token: str) -
     else:
         values.update({"Название": f"{draft.action} отчёт · {task.title[:180]}", "Вид": draft.action})
         person = task.participant(draft.employee_id)
-        due = (person.due if person else "") or task.due
-        if draft.action == a.FINAL and due:
+        due = task.interim_due if draft.action == a.INTERIM else ((person.due if person else "") or task.due)
+        if due:
             values["Срок отчёта"] = due
         if person:
             values[SCOPE] = draft.scope

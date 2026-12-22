@@ -135,8 +135,9 @@ def _people(task: a.Assignment):
 
 def _assignment(task: a.Assignment, person: a.Participant) -> Notice:
     title = f"Новое поручение\n{task.title[:250]}\nВаша роль — {person.role}"
-    if person.responsibility or task.expected:
-        title += "\nЧто сделать — " + (person.responsibility or task.expected)[:450]
+    instructions = person.responsibility or task.full_text or task.expected
+    if instructions:
+        title += "\nЧто сделать — " + instructions[:450]
     due = person.due or task.due
     title += "\nВаш срок — " + a.format_day(due)
     if task.mode == a.SHARED:
@@ -230,6 +231,10 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
                 reports_for_person = waiting[(task.id, person.employee_id)]
                 relevant = [r.due for r in reports_for_person
                             if r.due and r.status in {a.WAITING, a.REVISION}]
+                if (task.interim_due and person.status in {a.ACTIVE, a.REVISION}
+                        and not any(r.kind in {a.INTERIM, a.FINAL} for r in reports_for_person)
+                        and (task.reporter == person.employee_id if task.mode == a.SHARED else person.role != a.COEXECUTOR)):
+                    relevant.append(task.interim_due)
                 if (person.status in {a.ACTIVE, a.REVISION}
                         and not any(r.kind == a.FINAL and r.status in {a.PENDING, a.ACCEPTED}
                                     for r in reports_for_person)):

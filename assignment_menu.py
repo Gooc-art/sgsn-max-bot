@@ -20,6 +20,7 @@ Rows = list[list[tuple[str, str]]]
 Response = tuple[str, Rows, Pending]
 HOME = "assignment_control"
 PAGE_SIZE = 6
+TEXT_PAGE_SIZE = 3500
 FILTERS = {
     "mine": "📌 Мои поручения", "team": "👥 Все доступные поручения",
     "soon": "📅 Ближайшие сроки", "late": "🔴 Просрочено",
@@ -68,6 +69,8 @@ def task_list(data: reports.Overview, category: str, page: int) -> Response:
     until = (day + timedelta(days=6)).isoformat()
     items = []
     for task in data.tasks.values():
+        if task.draft and category not in {"team", "archive"}:
+            continue
         linked = data.visible_reports(task.id)
         people = task.participants if data.viewer.can_review(task) or data.viewer.service_manager else (
             (person,) if (person := task.participant(data.viewer.employee_id)) else ()
@@ -108,6 +111,8 @@ def task_list(data: reports.Overview, category: str, page: int) -> Response:
             label = ("🔴 " if due and due < day.isoformat() else "") + a.format_day(due)
             if due and due_label:
                 label += " · " + due_label
+        if task.draft:
+            label = "Не опубликовано · " + label
         items.append((due or "9999", (f"{label} · {task.title}"[:95], f"assignments:task:{task.id}")))
     items.sort(key=lambda i: i[0])
     rows = _page(items, page, f"assignments:{category}", lambda i: i[1])
@@ -117,7 +122,7 @@ def task_list(data: reports.Overview, category: str, page: int) -> Response:
 
 def dashboard(data: reports.Overview) -> Response:
     day = reports.today()
-    tasks = list(data.tasks.values())
+    tasks = [task for task in data.tasks.values() if not task.draft]
     active = [t for t in tasks if t.state == a.ACTIVE]
     current = [r for t in active for r in data.visible_reports(t.id)]
     overdue = [r for r in current if r.kind == a.INTERIM and r.overdue(day)]
@@ -145,6 +150,8 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
     linked = data.visible_reports(task.id)
     active = task.state == a.ACTIVE
     lines = [task.title[:300]]
+    if task.draft:
+        lines.append("Не опубликовано в MAX")
     if active and data.viewer.can_edit(task):
         own = task.participant(data.viewer.employee_id)
         current = [r for r in linked if not own or r.participant_id == own.id]
@@ -187,6 +194,9 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
     elif active and any(r.status == a.REVISION for r in linked):
         status = "Требуется доработка"
     lines += [f"Общий срок — {a.format_day(task.due)}", f"Состояние — {status}"]
+    if task.interim_due:
+        lines.append(f"Промежуточный отчёт до {a.format_day(task.interim_due)}")
+    description_index = len(lines)
     if task.expected:
         lines.append(f"\nОжидаемый результат\n{task.expected[:900 if task.participants else 1500]}")
     if task.comment:
@@ -223,8 +233,29 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
             suffix = " · " + a.format_day(stamp) if stamp else ""
             return (f"{prefix}{r.kind} · {r.status}{suffix}"[:95], f"assignments:report:{r.id}")
         rows.extend(_page(linked, page, f"assignments:task:{task.id}", label))
+    if task.full_text:
+        heading = f"\n{a.FULL_TEXT}\n"
+        available = 4000 - len("\n".join(lines)) - len(heading) - 1
+        if len(task.full_text) <= available:
+            lines.insert(description_index, heading + task.full_text)
+        else:
+            if available > 50:
+                lines.insert(description_index, heading + task.full_text[:available - 1] + "…")
+            rows.insert(0, [("📖 Полный текст поручения", f"assignments:text:{task.id}:0")])
     rows.append(back("assignments" if data.viewer.can_edit(task) else "assignments:team"))
     return "\n".join(lines), rows, ""
+
+
+def full_text(task: a.Assignment, page: int) -> Response:
+    last = max(0, (len(task.full_text) - 1) // TEXT_PAGE_SIZE)
+    page = min(page, last)
+    start = page * TEXT_PAGE_SIZE
+    title = f"{task.title[:300]} · {page + 1}/{last + 1}"
+    rows = []
+    if last:
+        rows.append([(arrow, f"assignments:text:{task.id}:{i}")
+                     for arrow, i in [("←", page - 1), ("→", page + 1)] if 0 <= i <= last])
+    return title + "\n\n" + task.full_text[start:start + TEXT_PAGE_SIZE], [*rows, back(f"assignments:task:{task.id}")], ""
 
 
 def report_card(data: reports.Overview, report_id: str) -> Response:
@@ -392,8 +423,10 @@ def response(client: ditable.Ditable, user_id: str, choice: Request, token: str)
         if not data.viewer.can_edit(task) or task.state != a.ACTIVE:
             raise PermissionError
         return "Отправьте комментарий одним сообщением.", [back(f"assignments:task:{task.id}")], task.id
-    if op in {"task", "ready", "active"}:
+    if op in {"task", "ready", "active", "text"}:
         page = int(parts[3]) if len(parts) == 4 and re.fullmatch(r"[0-9]{1,6}", parts[3]) else 0
+        if op == "text":
+            return full_text(data.task(row_id), page)
         return detail(data, row_id, page)
     if op == "page":
         op = "mine"

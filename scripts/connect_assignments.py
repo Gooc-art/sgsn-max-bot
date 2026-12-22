@@ -23,6 +23,7 @@ import okr_data
 
 
 TOKEN_NAME = "SGSN_ASSIGNMENTS_DITABLE_API_TOKEN"
+PIN_NAME = "SGSN_ASSIGNMENTS_EXPECTED_BASE_UUID"
 GROUPS_ENABLED = "SGSN_ASSIGNMENTS_GROUPS_ENABLED"
 REPORTER_TARGET = "SGSN_ASSIGNMENTS_REPORTER_TARGET"
 ENV_FILE = okr_data.STATE_DIR / "assignments.env"
@@ -379,15 +380,21 @@ def configure_form() -> None:
         print("::notice::Staff, deadline, result and publication fields were verified directly after the task name.")
 
 
-def connect(token: str) -> None:
-    client, already_linked, reporter_target = check_base(token)
-    if active_token_matches(token, reporter_target):
+def connect(token: str, *, checked=None, pin: str = "") -> None:
+    client, already_linked, reporter_target = checked or check_base(token)
+
+    def connected() -> bool:
+        return (active_token_matches(token, reporter_target)
+                and (not pin or service_environment().get(PIN_NAME) == pin))
+
+    if connected():
         print("::notice::The running BOTSGSN service already has the assignments base token.")
         verify_staff_readback(client, already_linked)
         return
     files = (
         (ENV_FILE, (f"{TOKEN_NAME}={token}\n{GROUPS_ENABLED}={int(bool(reporter_target))}\n"
-                    f"{REPORTER_TARGET}={reporter_target}\n").encode(), "assignments environment file"),
+                    f"{REPORTER_TARGET}={reporter_target}\n"
+                    + (f"{PIN_NAME}={pin}\n" if pin else "")).encode(), "assignments environment file"),
         (DROP_IN, b"[Service]\nEnvironmentFile=%h/.config/sgsn-max-bot/assignments.env\n", "assignments systemd drop-in"),
     )
     previous = {path: previous_content(path, label) for path, _, label in files}
@@ -399,7 +406,7 @@ def connect(token: str) -> None:
         restart_bot()
         for _ in range(5):
             try:
-                if active_token_matches(token, reporter_target):
+                if connected():
                     print("::notice::The running BOTSGSN service loaded the DiTable assignments token.")
                     break
             except (OSError, SetupError):
@@ -425,6 +432,58 @@ def connect(token: str) -> None:
     verify_staff_readback(client, already_linked)
 
 
+def switch_work_base(token: str) -> None:
+    """Check both bases before attaching the new, imported assignment card."""
+    import assignment_details
+    import assignments_form_schema
+
+    a = assignments
+    env = service_environment()
+    old_secret = env.get(TOKEN_NAME, "").strip()
+    if not old_secret:
+        raise SetupError("The live assignment base could not be identified.")
+    target = ditable.Ditable(token)
+    target.authenticate()
+    fields = table_fields(target)
+    extra = {name: dict(columns) for name, columns in assignment_details.FIELDS.items()}
+    extra[a.TASKS].update({a.FULL_TEXT: "long-text", "Срок промежуточного отчёта": "date",
+                          a.AUTHOR_LINK: "link", a.REVIEWER_LINK: "link", a.PUBLICATION: "single-select"})
+    if any(not cols.items() <= fields.get(name, {}).items() for name, cols in extra.items()):
+        raise SetupError("The supplied token does not match the new assignment template.")
+    tables, missing = assignments_form_schema._read_schema(target)
+    if missing or group_schema(target, fields) != "employee":
+        raise SetupError("DiTable did not confirm the links from the new assignment template.")
+    for name in (a.AUTHOR_LINK, a.REVIEWER_LINK):
+        assignments_form_schema._require_link(tables[a.TASKS], name, (tables[a.EMPLOYEES]["_id"],), multiple=False)
+    publication = assignments_form_schema._require_column(tables[a.TASKS], a.PUBLICATION, "single-select")
+    if a.PUBLISHED not in {opt["name"] for opt in publication["data"]["options"]}:
+        raise SetupError("The new base is missing the explicit publication option.")
+
+    old = ditable.Ditable(old_secret)
+    old.authenticate()
+    if old.base_uuid != target.base_uuid:
+        tasks = [row for row in old.list_rows(a.TASKS) if a.text(row, "Поручение")]
+        open_published = [row for row in tasks if a.text(row, a.PUBLICATION) == a.PUBLISHED
+                          and a.text(row, "Состояние") not in {a.CLOSED, a.CANCELLED}]
+        reports = old.list_rows(a.REPORTS)
+        print(f"::notice::Previous base: {len(tasks)} assignments, {len(open_published)} published and open, "
+              f"{len(reports)} reports.")
+        if open_published or reports:
+            raise SetupError("Switch paused. Previous published assignments or reports would disappear from MAX.")
+
+    checked = check_base(token)
+    task_rows = target.list_rows(a.TASKS)
+    published = sum(a.text(row, a.PUBLICATION) == a.PUBLISHED for row in task_rows)
+    print(f"::notice::New template verified. Assignment rows: {len(task_rows)}; marked for publication: {published}.")
+    for key in ("SGSN_ASSIGNMENTS_MANAGER_IDS", "SGSN_ASSIGNMENTS_SERVICE_MANAGER_IDS"):
+        os.environ[key] = env.get(key, "")
+    filled = assignment_details.refresh(target)
+    print(f"::notice::Verified automatic fields: {filled['tasks_updated']} assignments and "
+          f"{filled['participants_updated']} participant records updated.")
+    connect(token, checked=checked, pin=target.base_uuid)
+    check_running()
+
+
 if __name__ == "__main__":
     try:
         if os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_key":
@@ -444,6 +503,8 @@ if __name__ == "__main__":
                 raise SetupError(f"Set {TOKEN_NAME} in GitHub Actions Secrets or use the one-time transfer.")
             if os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_probe":
                 probe(token)
+            elif os.environ.get("SGSN_ASSIGNMENTS_ACTION") == "assignments_switch":
+                switch_work_base(token)
             else:
                 connect(token)
     except SetupError as error:

@@ -21,6 +21,28 @@ SYNC_INTERVAL_SECONDS = 60
 ROW_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
 
 
+# Physical names may be changed in place. Keep the bot schema stable across
+# rolling updates and normalize only the five-table assignments base.
+CARD_LABELS = {
+    "Поручения": {
+        "Поручение": "Наименование поручения",
+        "Рассылка в MAX": "Опубликовать в MAX",
+    },
+    "Участники поручений": {
+        "Назначение": "Участник и роль · авто",
+        "Срок участника": "Личный срок",
+        "Комментарий участника": "Комментарий · Заполняется из MAX",
+    },
+    "Отчёты": {
+        "Вид": "Вид отчёта · Заполняется из MAX",
+        "Результат": "Результат · Заполняется из MAX",
+        "Ссылка РСЭД": "Ссылка РСЭД · Заполняется из MAX",
+        "Файлы": "Файлы · Заполняется из MAX",
+        "Замечание": "Замечание проверяющего · Из MAX",
+    },
+}
+
+
 class LinkedRowUncertain(RuntimeError):
     """A linked row change could not be verified. Check row_id before retrying."""
 
@@ -81,6 +103,51 @@ class Ditable:
         self.base_path = ""
         self.base_uuid = ""
         self.gateway = False
+        self.card_columns: dict[str, dict[str, str]] | None = None
+
+    def _normalize_schema(self, metadata: dict) -> None:
+        tables = {table["name"]: table for table in metadata["tables"]}
+        names = {}
+        if {"Управления", "Сотрудники", *CARD_LABELS} <= tables.keys():
+            for table, aliases in CARD_LABELS.items():
+                inverse = {visible: key for key, visible in aliases.items()}
+                columns = names[table] = {}
+                for col in tables[table]["columns"]:
+                    actual = col["name"]
+                    key = inverse.get(actual, actual)
+                    if key in columns:
+                        raise ValueError("Ambiguous assignment column alias")
+                    columns[key] = actual
+                    col["name"] = key
+        self.card_columns = names
+
+    def _metadata(self) -> dict:
+        metadata = self.base_request("GET", "/metadata/")["metadata"]
+        if self.card_columns is None:
+            self._normalize_schema(metadata)
+        return metadata
+
+    def _card_names(self, table: str | None) -> dict[str, str]:
+        if table not in CARD_LABELS:
+            return {}
+        if self.card_columns is None:
+            self._metadata()
+        return (self.card_columns or {}).get(table, {})
+
+    def _normalize_row(self, table: str | None, row: dict) -> dict:
+        columns = self._card_names(table)
+        if columns:
+            for name, alias in CARD_LABELS[table].items():
+                if alias in row:
+                    if name in row:
+                        raise ValueError("Ambiguous assignment cell")
+                    row[name] = row.pop(alias)
+            if table == "Поручения":
+                # The API omits empty cells. Recognize drafts before the first fill.
+                for field in ("№ поручения", "Полный текст поручения"):
+                    if field in columns:
+                        row.setdefault(field, None)
+        return row
 
     def request(self, method: str, path: str, token: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
@@ -110,7 +177,10 @@ class Ditable:
         if not self.access_token:
             self.authenticate()
         try:
-            return self.request(method, self.base_path + path, self.access_token, body)
+            result = self.request(method, self.base_path + path, self.access_token, body)
+            if method == "GET" and path == "/metadata/":
+                self._normalize_schema(result["metadata"])
+            return result
         except urllib.error.HTTPError as error:
             if error.code in {401, 403}:
                 self.access_token = ""
@@ -149,11 +219,15 @@ class Ditable:
             if seen_ids.intersection(ids):
                 raise RuntimeError("DITABLE returned a repeated page")
             seen_ids.update(ids)
-            rows.extend(page)
+            rows.extend(self._normalize_row(table_name, row) for row in page)
             if len(page) < PAGE_SIZE:
                 return rows
 
     def update_rows(self, table_name: str, updates: list[dict]) -> None:
+        if any(set(item["row"]) & CARD_LABELS.get(table_name, {}).keys() for item in updates):
+            columns = self._card_names(table_name)
+            updates = [{**item, "row": {columns.get(field, field): value
+                                         for field, value in item["row"].items()}} for item in updates]
         path = "/rows/" if self.gateway else "/batch-update-rows/"
         for start in range(0, len(updates), PAGE_SIZE):
             self.base_request("PUT", path, {"table_name": table_name, "updates": updates[start:start + PAGE_SIZE]})
@@ -165,7 +239,7 @@ class Ditable:
         row = self.base_request("GET", f"/rows/{row_id}/?{query}")
         if row.get("_id") != row_id:
             raise RuntimeError("DITABLE did not return the requested row")
-        return row
+        return self._normalize_row(table_name, row)
 
     def _discard_new_row(self, table_name: str, row_id: str) -> None:
         ids = {"row_ids": [row_id]} if self.gateway else {"row_id": row_id}
@@ -200,7 +274,7 @@ class Ditable:
         if len(wanted) != len(targets):
             raise ValueError("Duplicate linked staff IDs")
 
-        tables = self.base_request("GET", "/metadata/")["metadata"]["tables"]
+        tables = self._metadata()["tables"]
         # A name must identify exactly one table or column before we can write.
         table, = (t for t in tables if t["name"] == table_name)
         target, = (t for t in tables if t["name"] == other_table)
@@ -255,7 +329,7 @@ class Ditable:
     def link_empty_cell(self, table_name: str, row_id: str, field: str, target_name: str, target_row: str) -> None:
         if not ROW_ID.fullmatch(row_id) or not ROW_ID.fullmatch(target_row):
             raise ValueError("Invalid linked row ID")
-        tables = {t["name"]: t for t in self.base_request("GET", "/metadata/")["metadata"]["tables"]}
+        tables = {t["name"]: t for t in self._metadata()["tables"]}
         table, target = tables[table_name], tables[target_name]
         link = next(c for c in table["columns"] if c["name"] == field)
         data = link.get("data") or {}
@@ -275,7 +349,7 @@ class Ditable:
                           other_table: str, other_row_id: str, *,
                           additional_links: tuple[tuple[str, str, str], ...] = ()) -> str:
         """Publish the supplied fields once each requested relation is verified."""
-        tables = {t["name"]: t for t in self.base_request("GET", "/metadata/")["metadata"]["tables"]}
+        tables = {t["name"]: t for t in self._metadata()["tables"]}
         table = tables[table_name]
         columns = {c["name"]: c for c in table["columns"]}
         requested = ((link_column, other_table, other_row_id), *additional_links)
@@ -301,7 +375,7 @@ class Ditable:
 
         # SeaTable ignores {}. An empty text cell creates a blank draft even if
         # the append response is lost, without publishing an unassigned task.
-        draft = {title: ""}
+        draft = {self._card_names(table_name).get(title, title): ""}
         body = {"rows": [draft]} if self.gateway else {"row": draft}
         row_id = _inserted_row_id(self.base_request("POST", "/rows/", {
             "table_name": table_name, "apply_default": False, **body,

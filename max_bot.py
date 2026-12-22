@@ -25,6 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import assignment_creation
+import assignment_details
 import assignment_menu
 import assignment_notices
 import assignment_reports
@@ -1119,6 +1120,11 @@ def assignment_notice_worker() -> None:
             assignment_roster.synchronize(client)
         except Exception as error:
             print(f"Assignments roster unavailable: {type(error).__name__}", file=sys.stderr)
+        try:
+            if assignments.groups_enabled() and client._card_names(assignments.TASKS).get(assignments.TASK_NUMBER):
+                assignment_details.refresh(client)
+        except Exception as error:
+            print(f"Assignments details unavailable: {type(error).__name__}", file=sys.stderr)
         try:
             admitted = load_allowed_users() | {normalize_user_id(uid) for uid in ACCESS_ADMIN_USER_IDS}
             assignment_notices.deliver(client, admitted, is_allowed, send_text)

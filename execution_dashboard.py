@@ -38,6 +38,8 @@ def clean(value, size=384):
 def projection(viewer, tasks, units, overview, stamp):
     output = []
     for task in tasks:
+        if task.draft:
+            continue
         persons = {person.id: person for person in task.participants}
         people = [{"name": clean(person.name, 160), "unit": clean(person.unit, 160),
                    "role": clean(person.role, 50), "due": person.due, "status": clean(person.status, 50)}
