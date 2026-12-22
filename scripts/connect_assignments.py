@@ -272,6 +272,49 @@ def check_group_links(client: ditable.Ditable) -> None:
         ) + ".")
 
 
+def check_card_delivery(client: ditable.Ditable, env: dict[str, str]) -> None:
+    """Summarize published cards and notification outcomes without logging personnel."""
+    import assignment_notices
+    import assignment_roster
+
+    a = assignments
+    for name in (GROUPS_ENABLED, REPORTER_TARGET, "SGSN_ASSIGNMENTS_MANAGER_IDS",
+                 "SGSN_ASSIGNMENTS_SERVICE_MANAGER_IDS"):
+        os.environ[name] = env.get(name, "")
+    fields = assignment_roster._fields(client)[a.TASKS]
+    staff = {row["_id"]: row for row in client.list_rows(a.EMPLOYEES)}
+    units = {row["_id"]: a.text(row, "Название") for row in client.list_rows(a.UNITS)}
+    max_ids = {}
+    for employee_id, row in staff.items():
+        max_ids.setdefault(a.text(row, a.MAX_ID), []).append(employee_id)
+    tasks = {task.id: task for task in a.load_tasks(client, staff, units)}
+    counts = Counter()
+    for row in client.list_rows(a.TASKS):
+        if a.text(row, a.PUBLICATION) != a.PUBLISHED:
+            continue
+        counts["published"] += 1
+        _, people, invalid = a.direct_roster(row)
+        counts["selected"] += len(people)
+        counts["role_conflict"] += invalid
+        counts["unknown_employee"] += len(set(people) - staff.keys())
+        if people:
+            fresh = assignment_roster._get_task(client, row["_id"], fields)
+            counts["inconsistent_roster_read"] += a.direct_roster(fresh) != a.direct_roster(row)
+        task = tasks.get(row["_id"])
+        counts["linked"] += len(task.participants) if task else 0
+        counts["not_active"] += a.text(row, "Состояние") != a.ACTIVE
+        counts["reviewer_invalid"] += a.resolve_reviewer(row, staff, max_ids, set(people))[1]
+        counts["ready"] += bool(task and task.state == a.ACTIVE and not a.publication_error(task))
+    history = Counter(state for _, _, _, state in assignment_notices.recorded(client.base_uuid, "assignment:"))
+    print("::notice::Published-card diagnostics: " + ", ".join(f"{key}={counts[key]}" for key in (
+        "published", "selected", "linked", "role_conflict", "unknown_employee",
+        "inconsistent_roster_read", "not_active", "reviewer_invalid", "ready",
+    )) + ".")
+    print("::notice::MAX assignment delivery: " + ", ".join(f"{key}={history[key]}" for key in (
+        "sent", "failed", "blocked", "unknown", "pending", "sending",
+    )) + ".")
+
+
 def check_running() -> None:
     env = service_environment()
     token = env.get(TOKEN_NAME, "").strip()
@@ -296,6 +339,8 @@ def check_running() -> None:
     print(f"::notice::The running bot can read all {len(names)} assignments tables.")
     if reporter_target:
         check_group_links(client)
+        if assignments.TASK_NUMBER in tables[assignments.TASKS]:
+            check_card_delivery(client, env)
 
 
 def enable_notices() -> None:
