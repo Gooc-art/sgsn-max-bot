@@ -269,6 +269,39 @@ class Ditable:
             relation = {"other_rows_ids_map": {row_id: target_rows}}
         self.base_request("POST", "/links/", {"link_id": link["data"]["link_id"], **tables, **relation})
 
+    def _link_imported_draft(self, table: dict, row_id: str, link: dict, target: dict, target_row: str) -> None:
+        """Use the alternate DiTable routes only if a fresh draft link is still empty."""
+        def saved() -> bool:
+            value = _cell(self._read_row(table["name"], row_id), link)
+            if value is None or value == []:
+                return False
+            item = value[0] if isinstance(value, list) and len(value) == 1 else None
+            if (item.get("row_id") if isinstance(item, dict) else item) != target_row:
+                raise LinkedRowUncertain(row_id)
+            return True
+
+        self._add_relations(table, row_id, link, target, [target_row])
+        if saved():
+            return
+        names = {"table_name": table["name"], "other_table_name": target["name"]}
+        link_id = {"link_id": link["data"]["link_id"]}
+        body = {**names, **link_id, "table_row_id": row_id, "other_table_row_id": target_row}
+        legacy = f"/dtable-server/api/v1/dtables/{self.base_uuid}/links/"
+        gateway = f"/api-gateway/api/v2/dtables/{self.base_uuid}/links/"
+        candidates = [
+            (gateway, {**names, **link_id, "other_rows_ids_map": {row_id: [target_row]}}),
+            (legacy, body),
+        ]
+        for path, data in candidates:
+            try:
+                self.request("POST", path, self.access_token, data)
+            except urllib.error.HTTPError as error:
+                if error.code not in {400, 404, 405, 422}:
+                    raise
+            if saved():
+                return
+        raise RuntimeError("DiTable did not persist the links after trying the supported routes")
+
     def add_staff_links_if_empty(self, table_name: str, row_id: str, field: str, other_table: str,
                                  target_rows: list[str]) -> None:
         """Backfill one staff field without replacing links or completing a partial selection."""
@@ -399,7 +432,10 @@ class Ditable:
 
         try:
             for link, target, target_row in relations:
-                self._add_relations(table, row_id, link, target, [target_row])
+                if self._card_names("Поручения").get("Поручение") == "Наименование поручения":
+                    self._link_imported_draft(table, row_id, link, target, target_row)
+                else:
+                    self._add_relations(table, row_id, link, target, [target_row])
             read_linked()
         except Exception:
             self._discard_new_row(table_name, row_id)
