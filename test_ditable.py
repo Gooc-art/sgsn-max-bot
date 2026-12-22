@@ -26,6 +26,20 @@ class DitableTest(unittest.TestCase):
         self.assertTrue(client.gateway)
         self.assertEqual(client.base_path, f"/api-gateway/api/v2/dtables/{response['dtable_uuid']}")
 
+    def test_link_post_accepts_a_successful_empty_response_for_readback(self):
+        client = ditable.Ditable("fake")
+        with mock.patch.object(ditable.urllib.request, "urlopen") as open_url:
+            response = io.BytesIO()
+            response.status = 204
+            open_url.return_value = response
+            self.assertEqual(client.request("POST", "/example/links/", "fake", {}), {})
+
+            response = io.BytesIO()
+            response.status = 204
+            open_url.return_value = response
+            with self.assertRaises(json.JSONDecodeError):
+                client.request("POST", "/example/rows/", "fake", {})
+
     def test_sync_updates_changed_records_and_appends_only_new_ids(self):
         client = ditable.Ditable()
         table = {"columns": [{"name": name, "key": str(index)} for index, name in enumerate(ditable.FIELDS)]}

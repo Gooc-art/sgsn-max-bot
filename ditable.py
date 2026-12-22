@@ -157,7 +157,14 @@ class Ditable:
         )
         request.add_unredirected_header("Authorization", f"Token {token}")
         with urllib.request.urlopen(request, timeout=15) as response:
-            result = json.load(response)
+            try:
+                result = json.load(response)
+            except json.JSONDecodeError:
+                # The DiTable gateway may acknowledge a link POST without JSON.
+                # All link writers read the resulting relation before accepting it.
+                if method != "POST" or not path.endswith("/links/") or not 200 <= response.status < 300:
+                    raise
+                result = {}
         if not isinstance(result, dict) or result.get("error_message") or result.get("success") is False:
             raise RuntimeError("DITABLE did not accept the request")
         return result
