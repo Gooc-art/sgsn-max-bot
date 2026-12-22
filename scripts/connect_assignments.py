@@ -575,11 +575,18 @@ def check_assignment_dashboard() -> None:
           f"{len(sector_units)} digitization entries, {len(sector_tasks)} digitization assignments; "
           f"{sum(task.get('state') == assignments.ACTIVE for task in sector_tasks)} active.")
     if ui:
-        patterns = ("snapshot.areas", "data.units", "area(task.unit)", "departments",
-                    '["overdue",', 'setOptions(unit', 'filter.value=', 'цифровизац', 'подразделен', 'сектора')
-        lines = [line.strip() for line in ui.splitlines() if any(pattern in line for pattern in patterns)]
-        for index in range(0, min(len(lines), 32), 8):
-            print("::notice::Public execution UI: " + " | ".join(lines[index:index + 8])[:1600])
+        parts = ui.splitlines()
+        for marker, before, after in (
+            ("const memberships", 0, 7), ("const comparable", 0, 20),
+            ('get("areas").replaceChildren(...unitButtons)', 10, 4), ("const areas=", 0, 5),
+        ):
+            index = next((idx for idx, line in enumerate(parts) if marker in line), None)
+            if index is not None:
+                snippet = " | ".join(line.strip() for line in parts[max(0, index-before):index+after])
+                print("::notice::Public execution UI: " + snippet[:2500])
+    today = board["today"]
+    print(f"::notice::Digitization active and overdue: "
+          f"{sum(task.get('state') == assignments.ACTIVE and bool(task.get('due')) and task['due'] < today for task in sector_tasks)}.")
     print(f"::notice::Execution dashboard access equals bot access for {len(admitted)} users. "
           f"Full dashboard verified with {len(board['tasks'])} visible assignments, "
           "and MAX access outside the bot was denied.")
