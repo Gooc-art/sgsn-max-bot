@@ -16,6 +16,9 @@ class MaxBotTest(unittest.TestCase):
         b.sessions.clear()
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        menu_db = mock.patch.object(b.employee_registry, "DATABASE", b.Path(temp.name) / "employees.sqlite3")
+        menu_db.start()
+        self.addCleanup(menu_db.stop)
         access_file = b.Path(temp.name) / "administrative-user-ids"
         access_file.write_text("42\n", encoding="utf-8")
         access_patch = mock.patch.object(b, "ADMINISTRATIVE_USERS_FILE", access_file)
@@ -210,6 +213,44 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(calls[0], ("PUT", "/messages", {"message_id": "old"}))
         self.assertEqual(calls[1][0:2], ("POST", "/messages"))
         self.assertEqual(b.sessions["42"].menu_message_id, "new")
+
+    def test_assignment_notice_reuses_saved_menu_after_restart(self):
+        target = {"user_id": 42, "chat_id": 712, "_private_chat": True}
+        rows = [[("Главное меню", "main")]]
+        with (mock.patch.object(b, "is_allowed", return_value=True),
+              mock.patch.object(b, "handle_employee_registry", return_value=False),
+              mock.patch.object(b, "safe_ack_callback"),
+              mock.patch.object(b, "assignment_response", return_value=("Мои поручения", rows, "")),
+              mock.patch.object(b, "assignment_queue") as work,
+              mock.patch.object(b.assignments, "configured_token", return_value="fixture"),
+              mock.patch.object(b, "request", side_effect=[
+                  {"message": {"body": {"mid": "menu"}}}, {"success": True}, {"success": True},
+              ]) as request,
+              mock.patch.object(b.time, "sleep")):
+            b.show_menu({"user_id": 42}, "Главное меню", rows)
+            b.sessions.clear()
+            b.handle(target, "", "assignment_notice:list", "notice", "notice-mid")
+            b.run_assignment_request(*work.put_nowait.call_args.args[0])
+        calls = [(call.args[0], call.args[2].get("message_id")) for call in request.call_args_list]
+        self.assertEqual(calls, [("POST", None), ("PUT", "menu"), ("DELETE", "notice-mid")])
+        self.assertEqual(b.get_session(target).menu_message_id, "menu")
+
+    def test_first_notice_can_become_the_menu_and_survive_the_next_notice(self):
+        target = {"user_id": 42}
+        choice = b.AssignmentRequest("assignments", "", notice_message_id="first")
+        session = b.get_session(target)
+        session.assignment_request = choice
+        with (mock.patch.object(b, "is_allowed", return_value=True),
+              mock.patch.object(b, "assignment_response", return_value=("Мои поручения", [], "")),
+              mock.patch.object(b, "request", return_value={"success": True}) as request,
+              mock.patch.object(b.time, "sleep"),
+              mock.patch.object(b.assignment_notices, "remember_message", return_value="first")):
+            b.run_assignment_request(target, session, choice)
+            b.sessions.clear()
+            b.clean_previous_assignment_notice("base", "42", mock.Mock(), {"mid": "next"})
+        self.assertEqual([(call.args[0], call.args[2].get("message_id")) for call in request.call_args_list],
+                         [("PUT", "first")])
+        self.assertEqual(b.get_session(target).menu_message_id, "first")
 
     def test_full_menu_flow_reuses_menu_message(self):
         b.sessions.clear()
@@ -634,7 +675,7 @@ class MaxBotTest(unittest.TestCase):
                 self.assertEqual(send.call_count, 2)
                 self.assertEqual(send.call_args_list[0].args[0], {"user_id": 82})
                 first, second = [row[0][1] for row in send.call_args_list[0].args[2]]
-                b.sessions["122"] = b.Session(menu_message_id="current-menu")
+                b.sessions["82"] = b.Session(menu_message_id="current-menu")
                 request.side_effect = [
                     {"success": True}, b.urllib.error.HTTPError("", 403, "", None, None), {"success": True},
                 ]
@@ -760,7 +801,7 @@ class MaxBotTest(unittest.TestCase):
                     b.pdf_worker()
 
         self.assertEqual(merged, [(target, "".join(urls).encode())])
-        self.assertIsNone(b.sessions["84"].pdf_merge)
+        self.assertIsNone(b.get_session(target).pdf_merge)
 
     def test_pdf_compression_returns_only_a_smaller_copy(self):
         target = {"user_id": 42}
@@ -870,9 +911,9 @@ class MaxBotTest(unittest.TestCase):
 
             complete.assert_called_once_with([{"role": "user", "content": question}])
             show_menu.assert_called_with(target, answer, b.CONSULTATION_BUTTONS)
-            self.assertFalse(b.sessions["7"].consultation.pending)
+            self.assertFalse(b.get_session(target).consultation.pending)
             b.handle(target, "/start")
-            self.assertIsNone(b.sessions["7"].consultation)
+            self.assertIsNone(b.get_session(target).consultation)
 
     def test_consultant_does_not_send_group_messages(self):
         target = {"chat_id": 7, "user_id": 42}

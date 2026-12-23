@@ -285,7 +285,7 @@ class AssignmentWorkflowTest(unittest.TestCase):
     def test_menu_handle_through_queue_preserves_input_and_cancels_drafts(self):
         target = {"user_id": 20, "chat_id": 1001, "_private_chat": True}
         session = bot.Session()
-        with (patch.dict(bot.sessions, {"1001": session}, clear=True), patch.dict(bot.processed_callbacks, clear=True),
+        with (patch.dict(bot.sessions, {"20": session}, clear=True), patch.dict(bot.processed_callbacks, clear=True),
               patch.object(bot, "safe_ack_callback"), patch.object(bot, "safe_show_menu"),
               patch.object(bot, "show_menu"), patch.object(bot, "is_allowed", return_value=True),
               patch.object(bot, "handle_employee_registry", return_value=False),

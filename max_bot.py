@@ -293,7 +293,7 @@ def send_contact_request(target: dict) -> None:
     }
     response = request("POST", "/messages", target_params(target), body)
     if show_polls or show_administrative:
-        sessions.setdefault(session_key(target), Session()).menu_message_id = message_id(response)
+        remember_menu(target, get_session(target), message_id(response))
     time.sleep(0.55)
 
 
@@ -306,11 +306,12 @@ def menu_edit_is_permanent(exc: Exception) -> bool:
 
 def show_menu(target: dict, text: str, buttons: KeyboardRows) -> bool:
     with menu_lock:
-        sess = sessions.setdefault(session_key(target), Session())
+        sess = get_session(target)
         body = {"text": text[:4000], "attachments": [keyboard(buttons)]}
-        if sess.menu_message_id:
+        previous = sess.menu_message_id
+        if previous:
             try:
-                response = request("PUT", "/messages", {"message_id": sess.menu_message_id}, body)
+                response = request("PUT", "/messages", {"message_id": previous}, body)
                 if response.get("success") is False:
                     raise RuntimeError(response.get("message") or "menu edit failed")
                 time.sleep(0.55)
@@ -319,12 +320,14 @@ def show_menu(target: dict, text: str, buttons: KeyboardRows) -> bool:
                 if not menu_edit_is_permanent(exc):
                     print(f"menu edit error: {exc}", file=sys.stderr)
                     return False
-                sess.menu_message_id = None
         response = send_text(target, text, buttons)
-        if response.get("success") is False:
+        mid = message_id(response)
+        if response.get("success") is False or not isinstance(mid, str) or not mid:
             return False
-        sess.menu_message_id = message_id(response)
-        return bool(sess.menu_message_id)
+        remember_menu(target, sess, mid)
+        if previous and previous != mid and private_menu_user(target):
+            remove_or_resolve_message(previous, "Меню обновлено.")
+        return True
 
 
 def safe_show_menu(target: dict, text: str, buttons: KeyboardRows) -> bool:
@@ -1090,8 +1093,19 @@ def run_assignment_request(target: dict, sess: Session, choice: AssignmentReques
         if sess.assignment_request is choice and is_allowed(target):
             sess.assignment_pending = pending
             sess.assignment_request = None
-            displayed = safe_show_menu(target, message, rows)
-            if displayed and opened and choice.notice_message_id != sess.menu_message_id:
+            reuse_notice = bool(opened and choice.notice_message_id and not sess.menu_message_id)
+            if reuse_notice:
+                # A restart during rollout may predate any stored menu.
+                # Reuse the clicked notification while establishing the first saved card.
+                sess.menu_message_id = choice.notice_message_id
+                displayed = safe_show_menu(target, message, rows)
+                if displayed and sess.menu_message_id == choice.notice_message_id:
+                    remember_menu(target, sess, choice.notice_message_id)
+                elif not displayed:
+                    sess.menu_message_id = None
+            else:
+                displayed = safe_show_menu(target, message, rows)
+            if displayed and opened and not reuse_notice and choice.notice_message_id != sess.menu_message_id:
                 obsolete = choice.notice_message_id
     if obsolete:
         remove_or_resolve_message(obsolete, "Карточка открыта.")
@@ -1128,7 +1142,9 @@ def clean_previous_assignment_notice(base: str, user_id: str, notice: assignment
     try:
         mid = message_id(response)
         if mid and (previous := assignment_notices.remember_message(base, user_id, notice, mid)):
-            remove_or_resolve_message(previous, "Уведомление обновлено.")
+            with menu_lock:
+                if previous != get_session({"user_id": user_id}).menu_message_id:
+                    remove_or_resolve_message(previous, "Уведомление обновлено.")
     except Exception as error:
         print(f"Assignments notice cleanup unavailable: {type(error).__name__}", file=sys.stderr)
 
@@ -1416,11 +1432,11 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
     elif action in {"employee_id", "/myid"}:
         sess.employee_input = ""
         employee_registry.begin_registration(user_id, now)
-        sess.menu_message_id = message_id(send_text(
+        remember_menu(target, sess, message_id(send_text(
             target,
             "Напишите фамилию, имя и отчество как в списке сотрудников. При совпадении бот сохранит ФИО вместе с вашим MAX ID.",
             EMPLOYEE_CANCEL_BUTTONS,
-        ))
+        )))
     elif action == "employee_cancel":
         sess.employee_input = ""
         employee_registry.cancel_registration(user_id)
@@ -1441,7 +1457,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
         try:
             name = employee_registry.save_registration(user_id, text)
         except ValueError as error:
-            sess.menu_message_id = message_id(send_text(target, str(error), EMPLOYEE_CANCEL_BUTTONS))
+            remember_menu(target, sess, message_id(send_text(target, str(error), EMPLOYEE_CANCEL_BUTTONS)))
             return True
         assignment_registry_changed.set()
         if is_allowed(target):
@@ -1451,7 +1467,7 @@ def handle_employee_registry(target: dict, sess: Session, text: str, payload: st
             if can_access_administrative(target):
                 buttons.insert(0, [ADMINISTRATIVE_BUTTON])
         result = f"Данные сохранены. ФИО совпало со списком.\nФИО: {name}\nВаш MAX ID: {user_id}"
-        sess.menu_message_id = message_id(send_text(target, result, buttons))
+        remember_menu(target, sess, message_id(send_text(target, result, buttons)))
     return True
 
 
@@ -1614,8 +1630,30 @@ def parse_ru_date(text: str) -> date | None:
     return None
 
 
+def private_menu_user(target: dict) -> str:
+    if target.get("user_id") and (not target.get("chat_id") or target.get("_private_chat")):
+        return normalize_user_id(target["user_id"])
+    return ""
+
+
 def session_key(target: dict) -> str:
-    return str(target.get("chat_id") or target["user_id"])
+    return private_menu_user(target) or f"chat:{target['chat_id']}"
+
+
+def get_session(target: dict) -> Session:
+    key = session_key(target)
+    with menu_lock:
+        if key not in sessions:
+            mid = employee_registry.chat_menu(private_menu_user(target))
+            sessions[key] = Session(menu_message_id=mid)
+        return sessions[key]
+
+
+def remember_menu(target: dict, sess: Session, mid: str | None) -> None:
+    if isinstance(mid, str) and mid:
+        with menu_lock:
+            sess.menu_message_id = mid
+            employee_registry.save_chat_menu(private_menu_user(target), mid)
 
 
 def rows_count(csv_path: Path) -> int:
@@ -1632,7 +1670,7 @@ def start_job(target: dict, start: date, end: date, court: str | None, *, saved_
     outdir = saved_report.outdir if saved_report else OUTPUT_ROOT / "bot" / job_id
     job = Job(job_id, target, start, end, court, outdir, saved_report=saved_report)
     jobs[job_id] = job
-    sessions.setdefault(session_key(target), Session()).last_job = job_id
+    get_session(target).last_job = job_id
     (report_delivery_queue if saved_report else job_queue).put(job)
     return job
 
@@ -1865,8 +1903,7 @@ def extract_event(update: dict) -> tuple[dict, str, str, str, str]:
 def handle(target: dict, text: str, payload: str = "", callback_id: str = "", source_message_id: str = "") -> None:
     if not target.get("user_id") and not target.get("chat_id"):
         return
-    key = session_key(target)
-    sess = sessions.setdefault(key, Session())
+    sess = get_session(target)
     action = payload or text
     acked = False
     if callback_id:
@@ -1931,7 +1968,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if notice_action:
         action = notice_action
     if callback_id and source_message_id and not sess.menu_message_id and not notice_action:
-        sess.menu_message_id = source_message_id
+        remember_menu(target, sess, source_message_id)
     if callback_id and source_message_id and sess.menu_message_id and source_message_id != sess.menu_message_id and not notice_action:
         safe_ack_callback(callback_id)
         return
@@ -2066,7 +2103,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
     if action in {"/start", "start", "Старт", "main"}:
         sess.step = ""
         sess.consultation = None
-        if not callback_id:
+        if not callback_id and not private_menu_user(target):
             sess.menu_message_id = None
         show_menu(target, "Главное меню", main_buttons(target))
     elif action == "okr_open" and callback_id and can_view_okr(target):

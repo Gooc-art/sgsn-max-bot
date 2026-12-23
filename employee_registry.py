@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import sys
 import unicodedata
 from collections import Counter
 from contextlib import closing, contextmanager
@@ -44,6 +45,37 @@ def database():
             "sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, start_date))"
         )
         yield connection
+
+
+def chat_menu(user_id: str) -> str | None:
+    if not user_id:
+        return None
+    try:
+        with database() as connection:
+            _ensure_chat_menus(connection)
+            row = connection.execute("SELECT mid FROM chat_menus WHERE user_id = ?", (user_id,)).fetchone()
+            return row[0] if row else None
+    except (OSError, sqlite3.Error) as error:
+        print(f"Chat menu state unavailable: {type(error).__name__}", file=sys.stderr)
+        return None
+
+
+def save_chat_menu(user_id: str, mid: str) -> None:
+    if not user_id:
+        return
+    try:
+        with database() as connection:
+            _ensure_chat_menus(connection)
+            connection.execute(
+                "INSERT INTO chat_menus VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET mid = excluded.mid",
+                (user_id, mid),
+            )
+    except (OSError, sqlite3.Error) as error:
+        print(f"Chat menu state not saved: {type(error).__name__}", file=sys.stderr)
+
+
+def _ensure_chat_menus(connection: sqlite3.Connection) -> None:
+    connection.execute("CREATE TABLE IF NOT EXISTS chat_menus (user_id TEXT PRIMARY KEY, mid TEXT NOT NULL)")
 
 
 def roster_matches(connection: sqlite3.Connection, key: str) -> list[str]:
