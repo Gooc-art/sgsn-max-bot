@@ -18,6 +18,7 @@ import employee_registry
 
 OPEN = re.compile(r"assignment_notice:(task|report):([A-Za-z0-9_-]{1,48})")
 OPEN_LIST = "assignment_notice:list"
+REMINDER_LABELS = {7: "Через 7 дней", 3: "Через 3 дня", 2: "Через 2 дня", 1: "Завтра"}
 STATUS_LABELS = {
     "pending": "Ожидает отправки", "sent": "MAX принял сообщение", "failed": "MAX отклонил сообщение",
     "unknown": "Доставка не подтверждена", "blocked": "Нет доступа в MAX",
@@ -210,10 +211,15 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
             recipients[task_id][employee_id] = user_id
 
     digest = defaultdict(list)
-    today = now.date()
-    digest_window = now.weekday() < 5 and 9 <= now.hour < 12
-    first = (today - timedelta(days=3 if today.weekday() == 0 else 1)).isoformat()
-    end = (today + timedelta(days=1)).isoformat()
+    local_now = now.astimezone(a.TIMEZONE) if now.tzinfo else now
+    today = local_now.date()
+    digest_window = 9 <= local_now.hour < 12
+    target_days = {(today + timedelta(days=days)).isoformat(): label
+                   for days, label in REMINDER_LABELS.items()}
+    if today.weekday() < 5:
+        target_days[today.isoformat()] = "Сегодня"
+        for days in range(1, 4 if today.weekday() == 0 else 2):
+            target_days[(today - timedelta(days=days)).isoformat()] = "Просрочено"
     for task in tasks.values():
         members = {p.employee_id: p for p in _people(task)}
         if task.id in active:
@@ -229,26 +235,36 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
         if digest_window and task.id in active:
             for person in members.values():
                 reports_for_person = waiting[(task.id, person.employee_id)]
-                relevant = [r.due for r in reports_for_person
-                            if r.due and r.status in {a.WAITING, a.REVISION}]
+                relevant = defaultdict(set)
+                for report in reports_for_person:
+                    if report.due and report.status in {a.WAITING, a.REVISION}:
+                        relevant[report.due].add(
+                            "промежуточный отчёт" if report.kind == a.INTERIM else "итоговый отчёт"
+                        )
                 if (task.interim_due and person.status in {a.ACTIVE, a.REVISION}
                         and not any(r.kind in {a.INTERIM, a.FINAL} for r in reports_for_person)
                         and (task.reporter == person.employee_id if task.mode == a.SHARED else person.role != a.COEXECUTOR)):
-                    relevant.append(task.interim_due)
+                    relevant[task.interim_due].add("промежуточный отчёт")
                 if (person.status in {a.ACTIVE, a.REVISION}
                         and not any(r.kind == a.FINAL and r.status in {a.PENDING, a.ACCEPTED}
                                     for r in reports_for_person)):
-                    relevant.append(person.due or task.due)
-                deadlines = [due for due in relevant if first <= due <= end]
-                if deadlines:
-                    due = min(deadlines)
-                    label = "Просрочено" if due < today.isoformat() else "Срок"
-                    digest[person.employee_id].append(f"• {label} {a.format_day(due)} · {task.title[:100]}")
-    for person, lines in digest.items():
+                    relevant[person.due or task.due].add("поручение")
+                for due, kinds in relevant.items():
+                    if due in target_days:
+                        title = task.title[:100]
+                        kind = ", ".join(sorted(kinds))
+                        label = target_days[due]
+                        line = f"• {label} · {a.format_day(due)} — {title} ({kind})"
+                        digest[person.employee_id].append((due, line))
+    for person, items in digest.items():
         key = f"digest:{today.isoformat()}:{person}"
-        message = "\n".join(["Сроки поручений", *lines[:10]])
-        if len(lines) > 10:
-            message += f"\nЕщё поручений — {len(lines) - 10}"
+        lines = [text for _, text in sorted(items)]
+        message = "Сроки поручений"
+        for index, line in enumerate(lines):
+            if len(message) + len(line) > 3700:
+                message += f"\nЕщё сроков — {len(lines) - index}"
+                break
+            message += "\n" + line
         notices.append(Notice(key, "", person, message, OPEN_LIST, "Мои поручения"))
     return notices, users
 

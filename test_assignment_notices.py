@@ -175,3 +175,42 @@ class AssignmentNoticesTest(unittest.TestCase):
                         remove.assert_called_once_with("notice", "Карточка открыта.")
                     else:
                         remove.assert_not_called()
+
+    def test_calendar_reminders_include_weekends_and_use_yanao_time(self):
+        self.task[a.PUBLICATION] = a.PUBLISHED
+        self.task["Срок исполнения"] = "2027-01-30"
+        for day, expected in [(23, "Через 7 дней"), (24, ""), (26, ""), (27, "Через 3 дня"),
+                              (28, "Через 2 дня"), (29, "Завтра")]:
+            with self.subTest(day=day):
+                now = datetime.fromisoformat(f"2027-01-{day}T04:30:00+00:00")
+                notices, _ = n.collect(self.client, self.allowed, now)
+                digests = [notice for notice in notices if notice.key.startswith("digest:")]
+                self.assertEqual(len(digests), 2 if expected else 0)
+                for notice in digests:
+                    self.assertIn(expected, notice.text)
+
+    def test_one_digest_contains_personal_and_separate_unsent_report_deadlines(self):
+        self.task[a.PUBLICATION] = a.PUBLISHED
+        self.task["Срок исполнения"] = "2027-01-30"
+        self.rows[a.PARTICIPANTS][0]["Срок участника"] = "2027-01-26"
+        report = {"_id": "r1", "Поручение": link("t1"), r.PARTICIPANT_LINK: link("p1"),
+                  r.SCOPE: r.SHARED, "Вид": a.INTERIM, "Проверка": a.WAITING,
+                  "Срок отчёта": "2027-01-25"}
+        self.rows[a.REPORTS] = [report]
+        self.now = self.now.replace(day=23, hour=9)
+        self.send_all()
+        digests = [call.args[1] for call in self.send.call_args_list
+                   if call.args[0]["user_id"] == "10" and call.args[1].startswith("Сроки")]
+        self.assertEqual(len(digests), 1)
+        self.assertIn("Через 2 дня · 25.01.2027", digests[0])
+        self.assertIn("Через 3 дня · 26.01.2027", digests[0])
+        self.assertNotIn("30.01.2027", digests[0])
+        self.send.reset_mock()
+        self.send_all()
+        self.send.assert_not_called()
+        report["Проверка"] = a.PENDING
+        notices, _ = n.collect(self.client, self.allowed, self.now)
+        text = next(notice.text for notice in notices
+                    if notice.employee_id == "e1" and notice.key.startswith("digest:"))
+        self.assertNotIn("25.01.2027", text)
+        self.assertIn("26.01.2027", text)
