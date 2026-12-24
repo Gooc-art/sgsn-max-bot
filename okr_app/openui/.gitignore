@@ -1,0 +1,4 @@
+node_modules/
+.preview/
+.reference/
+__pycache__/

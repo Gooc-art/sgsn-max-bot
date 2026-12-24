@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="referrer" content="no-referrer">
+  <title>СГСН ЯНАО · Рабочее пространство</title>
+  <link rel="icon" href="data:,">
+  <!-- OPENUI_CONFIG -->
+<!-- OPENUI_CSS -->
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap masthead-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>СГСН ЯНАО<small>Рабочее пространство</small></span></div><span class="app-label">АНАЛИТИКА</span>
+
+    </div>
+  </header>
+
+  <p id="exec-access-notice" class="wrap" aria-live="polite" hidden>
+    <button id="exec-access-retry" type="button" class="ghost">Повторить проверку доступа к поручениям</button>
+  </p>
+  <nav id="exec-nav" class="wrap exec-nav" aria-label="Разделы мини-приложения" hidden>
+  <button type="button" id="exec-back" aria-current="page">OKR</button>
+  <button type="button" id="exec-open">Поручения</button>
+</nav>
+  <main class="wrap" id="okr-main">
+<section class="page-intro" aria-labelledby="signal-okr-heading">
+      <div class="page-copy">
+        <p class="eyebrow">01 / OKR</p><h1 id="signal-okr-heading">Цели и результаты</h1><strong id="updated" aria-live="polite">Загружаю данные</strong>
+      </div><span class="year-label" aria-label="Отчётный год 2026">2026</span>
+    </section>
+    <p id="dashboard-status" role="status">Загружаю данные ОКР…</p>
+    <div id="dashboard" hidden>
+      <h2 class="sr-only">Выполнение целей</h2>
+    <div class="overview-grid"><button class="card" data-section="orders" aria-haspopup="dialog">
+        <span class="card-top"><span class="card-title">Выдача ЗОС</span><span class="arrow" aria-hidden="true"></span></span>
+        <span class="orders-metrics">
+          <span class="orders-stat"><span id="orders-value" class="figure">—</span><span id="orders-label" class="metric-label">Выдано ЗОС</span></span>
+          <span class="orders-stat orders-stat-refused"><span id="refusals" class="figure">—</span><span class="metric-label">Отказы в выдаче</span></span>
+        </span>
+        <span class="progress" aria-hidden="true"><span id="orders-progress"></span></span>
+        <span class="card-foot"><strong id="orders-status"></strong><span>Цель +25%</span></span>
+        <span class="card-action">Открыть реестр</span>
+      </button><section class="trend-panel" aria-labelledby="motion-trend-title"><div class="chart-heading"><div><p class="eyebrow">ДИНАМИКА ЗОС</p><h3 id="motion-trend-title">По кварталам</h3></div><output id="quarter-readout" aria-live="polite">—</output></div><div id="quarter-chart" class="chart" role="group"></div><p class="chart-hint">Нажмите или проведите по графику</p></section></div>
+    <div class="cards">
+      <button class="card" data-section="quality" aria-haspopup="dialog">
+        <span class="card-top"><span class="card-title">Знак качества</span><span class="arrow" aria-hidden="true"></span></span>
+        <span id="quality-value" class="figure">—</span>
+        <span class="metric-label">Объекты, которым вручили знак</span>
+        <span class="progress" aria-hidden="true"><span id="quality-progress"></span></span>
+        <span class="card-foot"><strong id="quality-status"></strong></span>
+        <span class="card-note">Включая впоследствии аннулированные знаки</span>
+      </button>
+      <button class="card" data-section="builders" aria-haspopup="dialog">
+        <span class="card-top"><span class="card-title">Рейтинг застройщиков</span><span class="arrow" aria-hidden="true"></span></span>
+        <span id="builders-value" class="figure">—</span>
+        <span id="builders-label" class="metric-label">Застройщики с максимальным баллом</span>
+        <span class="progress" aria-hidden="true"><span id="builders-progress"></span></span>
+        <span class="card-foot"><strong id="builders-status"></strong><span id="builders-total"></span></span>
+        <span class="card-action">Весь рейтинг <span aria-hidden="true">›</span></span>
+      </button>
+    </div>
+
+      <section id="oversight" class="oversight" aria-labelledby="oversight-title" hidden>
+        <h2 id="oversight-title">Надзор в цифрах</h2>
+        <dl class="oversight-metrics">
+          <div><dt>Объекты без ЗОС</dt><dd id="oversight-objects">—</dd></div>
+          <div><dt>Контролируемые лица</dt><dd id="oversight-controlled-persons">—</dd></div>
+          <div><dt>Предписания</dt><dd id="oversight-prescriptions">—</dd></div>
+        </dl>
+      </section>
+    </div>
+    <footer class="refresh-schedule"><span>Обновление в 08:00 и 14:00</span><span>Время Салехарда</span></footer>
+  </main>
+
+  <main id="exec-screen" class="wrap exec-screen" hidden>
+  <header class="exec-head page-intro">
+    <div class="page-copy"><p class="eyebrow">02 / ПОРУЧЕНИЯ</p><h1 tabindex="-1" id="exec-title">Контроль исполнения</h1><p id="exec-fresh"></p></div>
+    <details class="exec-more">
+      <summary aria-label="Действия и фильтры" title="Действия и фильтры"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="2" fill="currentColor"/><circle cx="16" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="17" r="2" fill="currentColor"/></svg> Фильтры</summary>
+      <dialog class="filter-sheet" aria-labelledby="filter-title"><div class="sheet-handle" aria-hidden="true"></div><div class="sheet-head"><div><p class="eyebrow">НАСТРОЙКА ВИДА</p><h2 id="filter-title">Фильтры поручений</h2></div><button type="button" class="sheet-close" aria-label="Закрыть фильтры">×</button></div><div class="exec-more-panel">
+        <div class="exec-actions"><button type="button" id="exec-refresh">Обновить</button><button type="button" id="exec-export" hidden>Выгрузить все (CSV)</button></div>
+        <details class="exec-filter-toggle" open><summary>Фильтры и период</summary><div class="exec-filters">
+          <label>Управление<select id="exec-unit"></select></label>
+          <label>Исполнитель<select id="exec-employee"></select></label>
+          <label>Статус<select id="exec-filter"></select></label>
+          <label>Срок с<input id="exec-from" type="date"></label>
+          <label>Срок по<input id="exec-to" type="date"></label>
+        </div></details>
+      </div><button class="sheet-apply" type="button">Готово</button></dialog>
+    </details>
+  </header>
+  <p id="exec-status" role="status" aria-live="polite"></p>
+  <div id="exec-content" hidden>
+    <section class="status-board" aria-labelledby="exec-priority-title"><h2 id="exec-priority-title">Состояние поручений</h2><div id="exec-kpis" class="exec-kpis"></div></section>
+    <section aria-labelledby="exec-list-title">
+      <div class="exec-list-bar">
+        <h2 id="exec-list-title" tabindex="-1"><button type="button" id="exec-register-toggle" aria-expanded="true" aria-controls="exec-register"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m3.5 6 4.5 4 4.5-4"/></svg> Поручения <span id="exec-count" aria-live="polite"></span></button></h2>
+        <div class="exec-list-tools">
+          <button type="button" id="exec-areas-toggle" aria-expanded="false" aria-controls="exec-areas-panel">По подразделениям</button>
+          <button type="button" id="exec-search-toggle" aria-label="Поиск поручений" title="Поиск поручений" aria-expanded="false" aria-controls="exec-search-panel"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.5" cy="10.5" r="5.8"/><path d="m15 15 4 4"/></svg></button>
+        </div>
+      </div>
+      <aside id="exec-brief" aria-labelledby="exec-brief-title" hidden>
+        <h3 id="exec-brief-title">В первую очередь</h3>
+        <div id="exec-brief-rows"></div>
+        <button type="button" id="exec-brief-all">Развернуть список <span aria-hidden="true">↓</span></button>
+      </aside>
+      <div id="exec-register">
+      <div id="exec-areas-panel" hidden>
+        <p class="exec-area-caption">Просроченные поручения по ТУ, без фильтров</p>
+        <div id="exec-areas" class="exec-areas"></div>
+      </div>
+      <div id="exec-applied" class="exec-applied" hidden><span id="exec-scope" role="status"></span><button type="button" id="exec-reset">Сбросить</button></div>
+      <div id="exec-search-panel" hidden><label class="exec-search-lead">Поиск<input id="exec-search" type="search" placeholder="Поручение, ТУ или исполнитель"></label></div>
+      <p id="exec-empty" hidden>По выбранным условиям поручений нет.</p>
+      <div class="exec-list" id="exec-list"></div>
+      </div>
+    </section>
+  </div>
+</main>
+  <dialog id="detail" aria-labelledby="detail-title">
+    <div class="detail-header">
+      <div><h2 id="detail-title"></h2><p>Записи из ДиТейбла</p></div>
+      <form method="dialog"><button class="close" aria-label="Закрыть">×</button></form>
+    </div>
+    <div class="detail-body">
+      <section id="orders-breakdown" class="modal-chart" aria-labelledby="chart-title" hidden>
+        <h3 id="chart-title">Заключения по кварталам</h3>
+        
+      </section>
+      <input id="search" type="search" aria-label="Поиск по строкам" placeholder="Поиск по строкам">
+      <ul id="records" aria-live="polite"></ul>
+    </div>
+  </dialog>
+  <script defer src="https://st.max.ru/js/max-web-app.js"></script>
+  
+<!-- OPENUI_SCRIPTS -->
+</body>
+</html>
