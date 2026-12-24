@@ -13,7 +13,7 @@
 <body>
   <header class="masthead">
     <div class="wrap masthead-inner">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>СГСН ЯНАО<small>Панель руководителя</small></span></div><span class="app-label">ЯМАЛ · 2026</span>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 19.5h18M5.5 17v-6l6.5-6 6.5 6v6M9 17v-5h6v5M3 10.5l9-8 9 8"/></svg></span><span>СГСН ЯНАО<small>Рабочее пространство</small></span></div><span class="app-label">ЯМАЛ · 2026</span>
 
     </div>
   </header>
@@ -23,28 +23,30 @@
   </p>
   <nav id="exec-nav" class="wrap exec-nav" aria-label="Разделы мини-приложения" hidden>
   <button type="button" id="exec-back" aria-current="page">OKR</button>
-  <button type="button" id="exec-open">Поручения</button>
+  <button type="button" id="exec-open">Контроль исполнения</button>
 </nav>
   <main class="wrap" id="okr-main">
 <section class="page-intro" aria-labelledby="signal-okr-heading">
       <div class="page-copy">
-        <p class="eyebrow">ОТЧЁТНЫЙ ПЕРИОД</p><h1 id="signal-okr-heading">OKR <span class="accent-year">/ 2026</span></h1><strong id="updated" aria-live="polite">Загружаю данные</strong>
-      </div>
+        <p class="eyebrow">РЕЗУЛЬТАТЫ СЛУЖБЫ</p><h1 id="signal-okr-heading">OKR</h1><p class="aurora-subtitle">Цели и результаты службы</p>
+      </div><div class="aurora-stamp"><b>2026</b><strong id="updated" aria-live="polite">Загружаю данные</strong></div>
     </section>
     <p id="dashboard-status" role="status">Загружаю данные ОКР…</p>
     <div id="dashboard" hidden>
       <h2 class="sr-only">Выполнение целей</h2>
-    <div class="overview-grid"><button class="card" data-section="orders" aria-haspopup="dialog">
-        <span class="card-top"><span class="card-title">Выдача ЗОС</span><span class="arrow" aria-hidden="true"></span></span>
-        <span class="orders-metrics">
-          <span class="orders-stat"><span id="orders-value" class="figure">—</span><span id="orders-label" class="metric-label">Выдано ЗОС</span></span>
-          <span class="orders-stat orders-stat-refused"><span id="refusals" class="figure">—</span><span class="metric-label">Отказы в выдаче</span></span>
-        </span>
-        <span class="progress" aria-hidden="true"><span id="orders-progress"></span></span>
-        <span class="card-foot"><strong id="orders-status"></strong><span>Цель +25%</span></span>
-        <span class="card-action">Реестр ЗОС</span>
-      </button><section class="trend-panel" aria-labelledby="motion-trend-title"><div class="chart-heading"><div><p class="eyebrow">ДИНАМИКА</p><h3 id="motion-trend-title">Выдано по кварталам</h3></div><output id="quarter-readout" aria-live="polite">—</output></div><div id="quarter-chart" class="chart" role="group"></div><p class="chart-hint">Проведите по графику для выбора квартала</p></section></div>
-    <div class="section-caption"><h2>Ключевые цели</h2><span>2 показателя</span></div><div class="cards">
+    <div class="aurora-desktopflow"><div class="overview-grid"><svg class="ribbon" viewBox="0 0 360 220" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs>
+<linearGradient id="aurora0" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#17122c"/><stop offset=".18" stop-color="#8250dc"/><stop offset=".38" stop-color="#c1b6ff"/><stop offset=".51" stop-color="#9bbdff"/><stop offset=".65" stop-color="#7c83df"/><stop offset=".78" stop-color="#b47ce5"/><stop offset="1" stop-color="#232747"/></linearGradient>
+<linearGradient id="aurora1" x1="0" x2="1" y1="1" y2="0"><stop stop-color="#211932"/><stop offset=".32" stop-color="#af9cf4"/><stop offset=".52" stop-color="#daedff"/><stop offset=".69" stop-color="#6260c8"/><stop offset="1" stop-color="#7c619f"/></linearGradient>
+<filter id="fblur"><feGaussianBlur stdDeviation="10"/></filter><filter id="fsoft"><feGaussianBlur stdDeviation="2.2"/></filter>
+<linearGradient id="fade" x2="0" y2="1"><stop stop-color="white"/><stop offset=".68" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient><mask id="fmask"><rect width="360" height="220" fill="url(#fade)"/></mask>
+</defs><g mask="url(#fmask)"><g class="shift"><path d="M-50 150 Q31 177 124 55 Q210 -52 304 49 Q358 112 419 62" fill="none" stroke="#847cff" stroke-width="22" opacity=".27" filter="url(#fblur)"/><path d="M-50 167 Q39 190 135 50 Q223 -52 305 51 Q359 111 419 68 L419 92 Q358 141 300 82 Q219 -11 148 83 Q53 215 -50 180Z" fill="url(#aurora0)" opacity=".8"/><path d="M-50 171Q39 190 139 55Q221 -45 303 58Q359 119 419 76" fill="none" stroke="#f8eaff" stroke-width="1.2" opacity=".65" filter="url(#fsoft)"/><path d="M-50 174Q42 194 142 62Q220 -39 302 64Q358 123 419 80" fill="none" stroke="#ceddff" stroke-width=".8" opacity=".66"/><path d="M-50 177Q44 199 145 70Q219 -27 301 71Q358 132 419 84" fill="none" stroke="#bd9bfa" stroke-width="3" opacity=".56" filter="url(#fsoft)"/><path d="M-45 166 Q45 185 135 50 Q223 -52 305 51 Q359 111 419 68" fill="none" stroke="url(#aurora1)" stroke-width="1.5" opacity=".95"/><path d="M-55 190 Q49 204 148 83 Q219 -11 300 82 Q358 141 419 92" fill="none" stroke="url(#aurora1)" stroke-width=".8" opacity=".6"/><path d="M-46 159 Q36 184 134 50 Q223 -52 305 51 Q359 111 419 68" fill="none" stroke="#d8d9ff" stroke-width="4" opacity=".27" filter="url(#fsoft)"/><path d="M-25 210 Q78 227 174 114 Q243 36 316 115 Q351 146 404 128" fill="none" stroke="#8c9fea" stroke-width="1.8" opacity=".4"/><path d="M-40 132 Q22 146 104 31 Q187 -76 287 18 Q365 89 411 37" fill="none" stroke="#b3a5ff" stroke-width="1" opacity=".27"/></g></g></svg>
+      <button class="card" data-section="orders" aria-haspopup="dialog">
+      <span class="card-top"><span class="card-title">Выдача заключений</span><span class="arrow" aria-hidden="true"></span></span>
+      <span class="orders-metrics"><span class="orders-stat"><span id="orders-value" class="figure">—</span><span id="orders-label" class="metric-label">Выдано ЗОС</span></span><span class="orders-ratio"><strong id="orders-ratio">—</strong><small>Доля выдач</small></span></span>
+      <span class="aurora-orders-foot"><span><strong>+25%</strong><small>Целевой рост</small></span><span><strong id="refusals">—</strong><small>Отказы в выдаче</small></span></span>
+      <span class="progress" hidden aria-hidden="true"><span id="orders-progress"></span></span><span id="orders-status" class="aurora-data-note"></span></button>
+      <section class="trend-panel" aria-labelledby="motion-trend-title"><div class="chart-heading"><div><h3 id="motion-trend-title">Динамика по кварталам</h3><span class="chart-subtitle">Количество ЗОС</span></div><output id="quarter-readout" aria-live="polite">—</output></div><div id="quarter-chart" class="chart" role="group"></div><p class="chart-hint">Проведите для выбора квартала</p></section></div><section class="aurora-secondary">
+    <div class="section-caption"><h2>Ключевые цели</h2><span>Выполнение плана</span></div><div class="cards">
       <button class="card" data-section="quality" aria-haspopup="dialog">
         <span class="card-top"><span class="card-title">Знак качества</span><span class="arrow" aria-hidden="true"></span></span>
         <span id="quality-value" class="figure">—</span>
@@ -71,13 +73,13 @@
           <div><dt>Предписания</dt><dd id="oversight-prescriptions">—</dd></div>
         </dl>
       </section>
-    </div>
-    <footer class="refresh-schedule"><span>Обновление в 08:00 и 14:00</span><span>Время Салехарда</span></footer>
+    </section></div></div>
+    <footer class="refresh-schedule"><span>Обновление в 08:00 и 14:00</span><span>AURORA · ЯНАО</span></footer>
   </main>
 
   <main id="exec-screen" class="wrap exec-screen" hidden>
   <header class="exec-head page-intro">
-    <div class="page-copy"><p class="eyebrow">КОНТРОЛЬ ИСПОЛНЕНИЯ</p><h1 tabindex="-1" id="exec-title">Поручения</h1><p id="exec-fresh"></p></div>
+    <div class="page-copy"><p class="eyebrow">КОНТРОЛЬ ИСПОЛНЕНИЯ</p><h1 tabindex="-1" id="exec-title">Поручения</h1><p class="aurora-subtitle">Единый контур контроля</p><p id="exec-fresh"></p></div>
     <details class="exec-more">
       <summary aria-label="Действия и фильтры" title="Действия и фильтры"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="2" fill="currentColor"/><circle cx="16" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="17" r="2" fill="currentColor"/></svg> Фильтры</summary>
       <dialog class="filter-sheet" aria-labelledby="filter-title"><div class="sheet-handle" aria-hidden="true"></div><div class="sheet-head"><div><p class="eyebrow">НАСТРОЙКА ВИДА</p><h2 id="filter-title">Фильтры поручений</h2></div><button type="button" class="sheet-close" aria-label="Закрыть фильтры">×</button></div><div class="exec-more-panel">
@@ -94,7 +96,12 @@
   </header>
   <p id="exec-status" role="status" aria-live="polite"></p>
   <div id="exec-content" hidden>
-    <section class="status-board" aria-labelledby="exec-priority-title"><h2 id="exec-priority-title">В фокусе</h2><div id="exec-kpis" class="exec-kpis"></div></section>
+    <div class="aurora-execution-flow"><section class="status-board" aria-labelledby="exec-priority-title"><svg class="ribbon" viewBox="0 0 360 220" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs><linearGradient id="aurora2" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#292247"/><stop offset=".3" stop-color="#7773ce"/><stop offset=".48" stop-color="#cddaff"/><stop offset=".65" stop-color="#ac8ce9"/><stop offset="1" stop-color="#1b284a"/></linearGradient><filter id="b2"><feGaussianBlur stdDeviation="9"/></filter><linearGradient id="f2" x2="0" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient><mask id="m2"><rect width="360" height="220" fill="url(#f2)"/></mask></defs><g mask="url(#m2)"><g class="shift"><path d="M-20 174Q52 176 114 56Q185 -55 273 46Q334 122 389 46" fill="none" stroke="#8a84ff" stroke-width="25" opacity=".32" filter="url(#b2)"/><path d="M-20 174Q52 176 114 56Q185 -55 273 46Q334 122 389 46L389 82Q333 145 267 80Q191 -10 130 87Q65 201 -20 189Z" fill="url(#aurora2)"/><path d="M-20 179Q57 182 117 64Q185 -43 271 53Q335 128 389 58" fill="none" stroke="#d4e5ff" stroke-width="1" opacity=".7"/><path d="M-20 183Q61 191 123 75Q188 -27 269 65Q337 138 389 71" fill="none" stroke="#f9deff" stroke-width=".65" opacity=".52"/><path d="M-20 174Q52 176 114 56Q185 -55 273 46Q334 122 389 46" fill="none" stroke="#cddaff" stroke-width="1" opacity=".8"/></g></g></svg>
+<div class="aurora-control-head"><h2 id="exec-priority-title">Портфель поручений</h2></div>
+<div class="aurora-control-display">
+<button type="button" class="aurora-total" id="exec-total-reset"><strong id="exec-total">—</strong><span>Всего поручений</span><small><b id="exec-active">—</b> на контроле</small></button>
+<div class="aurora-rate"><svg viewBox="0 0 100 100" aria-hidden="true"><defs><linearGradient id="aurora-ring"><stop stop-color="#9499ff"/><stop offset=".6" stop-color="#ddebff"/><stop offset="1" stop-color="#9df6d8"/></linearGradient></defs><circle class="rate-base" cx="50" cy="50" r="39.8"/><circle id="exec-rate-ring" class="rate-sweep" cx="50" cy="50" r="39.8" stroke-dasharray="0 251"/></svg><div><strong id="exec-rate">—</strong><small>Исполнено</small></div></div>
+</div><div class="aurora-stack" id="exec-stack" aria-hidden="true"></div><div class="aurora-stack-caption"><span>Статусы исполнения</span><span id="exec-done-caption">—</span></div><div id="exec-kpis" class="exec-kpis"></div></section>
     <section aria-labelledby="exec-list-title">
       <div class="exec-list-bar">
         <h2 id="exec-list-title" tabindex="-1"><button type="button" id="exec-register-toggle" aria-expanded="true" aria-controls="exec-register"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m3.5 6 4.5 4 4.5-4"/></svg> Поручения <span id="exec-count" aria-live="polite"></span></button></h2>
@@ -119,7 +126,7 @@
       <div class="exec-list" id="exec-list"></div>
       </div>
     </section>
-  </div>
+  </div></div>
 </main>
   <dialog id="detail" aria-labelledby="detail-title">
     <div class="detail-header">

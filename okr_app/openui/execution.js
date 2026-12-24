@@ -9,9 +9,9 @@
   };
   const labels = [
     ["all", "Все поручения"], ["active", "В работе"], ["review", "На проверке", "review"],
-    ["overdue", "Поручения с просрочкой", "risk"], ["reports", "Отчёты с просрочкой", "risk"], ["closed", "Закрыто", "done"],
+    ["overdue", "Поручения с просрочкой", "risk"], ["reports", "Отчёты с просрочкой", "risk"], ["closed", "Закрыто", "done"], ["working", "В работе без просрочки и проверки"], ["review_clean", "На проверке без просрочки", "review"],
   ];
-  const dashboardOrder = ["all", "overdue", "review", "reports"];
+  const dashboardOrder = ["overdue", "working", "review_clean", "closed", "reports"];
   const number = new Intl.NumberFormat("ru");
   const stamp = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short", timeZone: "Asia/Yekaterinburg" });
   const str = value => typeof value === "string" ? value : "";
@@ -36,6 +36,7 @@
   const lateReports = (t,today) => active(t) ? reports(t).filter(r => lateReport(r,today)).length : 0;
   const matches = (t,k,today) => ({
     all: () => true, active: () => active(t), review: () => isReview(t),
+    working: () => active(t) && !lateTask(t,today) && !isReview(t), review_clean: () => isReview(t) && !lateTask(t,today),
     overdue: () => lateTask(t,today), reports: () => lateReports(t,today) > 0, closed: () => t.state === "Закрыто",
   })[k]?.() ?? true;
   const taskStatus = (task,today) => lateTask(task,today) ? "Просрочено" : isReview(task) ? "На проверке" : active(task) ? (str(task.progress) || task.state) : str(task.state);
@@ -153,6 +154,7 @@ function assignmentSnapshotUrl(payload) {
       : rows.filter(t => matches(t,key,snapshot.today)).length;
     const filter=get("filter"), unit=get("unit"), employee=get("employee"), search=get("search");
     const from=get("from"), to=get("to");
+    get("total-reset").onclick=()=>{setRegister(true);filter.value="all";update();};
     setOptions(filter,labels.filter(([key])=>key!=="reports").map(([key,label])=>[key,label]));
     function update() {
       if (!snapshot) return;
@@ -161,6 +163,13 @@ function assignmentSnapshotUrl(payload) {
         && (!from.value || (day(t.due) && t.due >= from.value))
         && (!to.value || (day(t.due) && t.due <= to.value))
         && (!phrase || [t.title,t.unit,...people(t).map(p=>p.name)].some(v=>str(v).toLocaleLowerCase("ru").includes(phrase))));
+      const total=filtered.length, closed=count(filtered,"closed"), onControl=count(filtered,"active"), pct=total?Math.round(closed/total*100):0;
+      get("total").textContent=number.format(total); get("active").textContent=number.format(onControl);
+      get("rate").textContent=total?pct+"%":"—"; get("rate-ring").setAttribute("stroke-dasharray",((total?closed/total:0)*250.07)+" 251"); get("rate-ring").style.visibility=closed>0?"visible":"hidden";
+      get("done-caption").textContent=number.format(closed)+" из "+number.format(total)+" закрыто";
+      const buckets=[["overdue","#ffb5c5"],["working","#bfbdff"],["review_clean","#ffdf97"],["closed","#9de0c9"]].map(([key,color])=>[count(filtered,key),color]);
+      const remainder=total-buckets.reduce((sum,[n])=>sum+n,0);if(remainder>0)buckets.push([remainder,"#9c9fb3"]);
+      get("stack").replaceChildren(...buckets.filter(([n])=>n>0).map(([n,color])=>{const b=el("i");b.style.width=100*n/total+"%";b.style.background=color;return b;}));
       const focused=document.activeElement;
       const metricFocus=focused?.dataset.metric;
       const unitFocus=focused?.dataset.unit;
@@ -171,7 +180,7 @@ function assignmentSnapshotUrl(payload) {
         const missing=key==="reports" && !snapshot.hasReports;
         b.disabled=missing;
         b.title=missing?"Сроки отчётов не входят в эту сводку":"";
-        b.append(el("strong",missing?"—":number.format(count(filtered,key))),el("span",missing?"Отчёты: нет данных":({all:"Все",overdue:"Просрочено",reports:"Отчёты с просрочкой"}[key]||title)));
+        b.append(el("strong",missing?"—":number.format(count(filtered,key))),el("span",missing?"Отчёты: нет данных":({all:"Все",overdue:"Просрочено",reports:"Отчёты с просрочкой",working:"В работе",review_clean:"На проверке",closed:"Исполнено"}[key]||title)));
         b.onclick=()=>{setRegister(true);filter.value=filter.value===key?"all":key;update();};
         return b;
       }));

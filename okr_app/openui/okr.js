@@ -42,16 +42,16 @@ function renderChart(values) {
   const svg=document.createElementNS(svgNS,"svg"); svg.setAttribute("class","luminous-plot"); svg.setAttribute("viewBox","0 0 400 150");svg.setAttribute("preserveAspectRatio","none");svg.setAttribute("aria-hidden","true");
   const plot=(tag,attrs,parent=svg)=>{const n=document.createElementNS(svgNS,tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));parent.append(n);return n;};
   const points=values.map((v,i)=>[50+i*100,132-v/max*112]);
-  const defs=plot("defs",{}); const grad=plot("linearGradient",{id:"plot-fill",x1:"0",y1:"0",x2:"0",y2:"1"},defs);plot("stop",{offset:"0%","stop-color":"#65a5ff","stop-opacity":".29"},grad);plot("stop",{offset:"100%","stop-color":"#65a5ff","stop-opacity":"0"},grad);
+  const defs=plot("defs",{}); const grad=plot("linearGradient",{id:"plot-fill",x1:"0",y1:"0",x2:"0",y2:"1"},defs);plot("stop",{offset:"0%","stop-color":"#b0aaff","stop-opacity":".29"},grad);plot("stop",{offset:"100%","stop-color":"#b0aaff","stop-opacity":"0"},grad);
   for(const y of [20,57,95,132])plot("line",{x1:0,x2:400,y1:y,y2:y,stroke:"#a6bfeb","stroke-opacity":".13","stroke-width":".7","stroke-dasharray":"3 5"});
-  const d=points.map(([x,y],i)=>(i?"L":"M")+x+" "+y).join(" ");
+  const d=points.reduce((d,[x,y],i)=>{if(!i)return "M"+x+" "+y;const [px,py]=points[i-1],m=(px+x)/2;return d+" C"+m+" "+py+" "+m+" "+y+" "+x+" "+y;},"");
   plot("path",{d:d+" L350 145 L50 145 Z",fill:"url(#plot-fill)"});
-  plot("path",{d,fill:"none",stroke:"#7bacff","stroke-width":"8","stroke-linecap":"round","stroke-linejoin":"round",opacity:".12"});
-  plot("path",{d,fill:"none",stroke:"#a9d8ff","stroke-width":"2.2","stroke-linecap":"round","stroke-linejoin":"round","vector-effect":"non-scaling-stroke"});
+  plot("path",{d,fill:"none",stroke:"#aba5ff","stroke-width":"8","stroke-linecap":"round","stroke-linejoin":"round",opacity:".12"});
+  plot("path",{d,fill:"none",stroke:"#c6c7ff","stroke-width":"2.2","stroke-linecap":"round","stroke-linejoin":"round","vector-effect":"non-scaling-stroke"});
   points.forEach(([x,y])=>plot("circle",{cx:x,cy:y,r:3.1,fill:"#c2dfff",stroke:"#263653","stroke-width":"1.3"}));
-  const indicator=plot("line",{x1:50,x2:50,y1:4,y2:145,stroke:"#a5c9ff","stroke-opacity":".65","stroke-width":"1.2"});
-  const halo=plot("circle",{cx:50,cy:132,r:10,fill:"#85bdff","fill-opacity":".19"});
-  const marker=plot("circle",{cx:50,cy:132,r:5,fill:"#e7f6ff",stroke:"#83baff","stroke-width":"2"});
+  const indicator=plot("line",{x1:50,x2:50,y1:4,y2:145,stroke:"#c8bcff","stroke-opacity":".65","stroke-width":"1.2"});
+  const halo=plot("circle",{cx:50,cy:132,r:10,fill:"#afa2ff","fill-opacity":".19"});
+  const marker=plot("circle",{cx:50,cy:132,r:5,fill:"#e7f6ff",stroke:"#c0b9ff","stroke-width":"2"});
   let dragging = null;
   chart.setAttribute("aria-label", "Выдано ЗОС по кварталам");
   const buttons = values.map((value, i) => {
@@ -136,7 +136,7 @@ function render(snapshot) {
   set("updated", typeof snapshot.updated_at === "string" && Number.isFinite(updatedAt.getTime())
     ? `Последнее обновление: ${dateTime.format(updatedAt)} · Салехард`
     : "Время последнего обновления недоступно");
-  set("quality-value", `${quality.awarded} из ${quality.target}`);
+  set("quality-value", `${quality.awarded} / ${quality.target}`);
   const remaining = Math.max(0, quality.target - quality.awarded);
   set("quality-status", remaining ? `Осталось до цели — ${remaining}` : "Цель выполнена");
   cardTone("quality", remaining ? "attention" : "good");
@@ -148,10 +148,13 @@ function render(snapshot) {
   cardTone("orders", "neutral");
   get("orders-progress").parentElement.hidden = true;
   set("refusals", numbers.format(orders.refusals));
+  const validOrders=Number.isSafeInteger(orders.issued)&&orders.issued>=0&&Number.isSafeInteger(orders.refusals)&&orders.refusals>=0;
+  const ordersSum=validOrders?orders.issued+orders.refusals:0;
+  set("orders-ratio",ordersSum?Math.round(orders.issued/ordersSum*100)+"%":"—");
   renderChart(orders.quarters);
 
   const share = builders.rated ? builders.perfect / builders.rated * 100 : 0;
-  set("builders-value", builders.rated ? `${numbers.format(builders.perfect)} из ${numbers.format(builders.rated)}` : "—");
+  set("builders-value", builders.rated ? `${numbers.format(builders.perfect)} / ${numbers.format(builders.rated)}` : "—");
   set("builders-status", builders.rated ? `${numbers.format(share)}% набрали 100 баллов` : "Нет подтверждённых оценок");
   set("builders-total", "");
   set("builders-label", "Набрали 100 баллов");
