@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
   <title>СГСН ЯНАО · Рабочее пространство</title>
   <link rel="icon" href="data:,">
@@ -13,7 +13,7 @@
 <body>
   <header class="masthead">
     <div class="wrap masthead-inner">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>СГСН ЯНАО<small>Рабочее пространство</small></span></div><span class="app-label">АНАЛИТИКА</span>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>СГСН ЯНАО<small>Панель руководителя</small></span></div><span class="app-label">ЯМАЛ · 2026</span>
 
     </div>
   </header>
@@ -28,8 +28,8 @@
   <main class="wrap" id="okr-main">
 <section class="page-intro" aria-labelledby="signal-okr-heading">
       <div class="page-copy">
-        <p class="eyebrow">01 / OKR</p><h1 id="signal-okr-heading">Цели и результаты</h1><strong id="updated" aria-live="polite">Загружаю данные</strong>
-      </div><span class="year-label" aria-label="Отчётный год 2026">2026</span>
+        <p class="eyebrow">ОТЧЁТНЫЙ ПЕРИОД</p><h1 id="signal-okr-heading">OKR <span class="accent-year">/ 2026</span></h1><strong id="updated" aria-live="polite">Загружаю данные</strong>
+      </div>
     </section>
     <p id="dashboard-status" role="status">Загружаю данные ОКР…</p>
     <div id="dashboard" hidden>
@@ -42,9 +42,9 @@
         </span>
         <span class="progress" aria-hidden="true"><span id="orders-progress"></span></span>
         <span class="card-foot"><strong id="orders-status"></strong><span>Цель +25%</span></span>
-        <span class="card-action">Открыть реестр</span>
-      </button><section class="trend-panel" aria-labelledby="motion-trend-title"><div class="chart-heading"><div><p class="eyebrow">ДИНАМИКА ЗОС</p><h3 id="motion-trend-title">По кварталам</h3></div><output id="quarter-readout" aria-live="polite">—</output></div><div id="quarter-chart" class="chart" role="group"></div><p class="chart-hint">Нажмите или проведите по графику</p></section></div>
-    <div class="cards">
+        <span class="card-action">Реестр ЗОС</span>
+      </button><section class="trend-panel" aria-labelledby="motion-trend-title"><div class="chart-heading"><div><p class="eyebrow">ДИНАМИКА</p><h3 id="motion-trend-title">Выдано по кварталам</h3></div><output id="quarter-readout" aria-live="polite">—</output></div><div id="quarter-chart" class="chart" role="group"></div><p class="chart-hint">Проведите по графику для выбора квартала</p></section></div>
+    <div class="section-caption"><h2>Ключевые цели</h2><span>2 показателя</span></div><div class="cards">
       <button class="card" data-section="quality" aria-haspopup="dialog">
         <span class="card-top"><span class="card-title">Знак качества</span><span class="arrow" aria-hidden="true"></span></span>
         <span id="quality-value" class="figure">—</span>
@@ -59,7 +59,7 @@
         <span id="builders-label" class="metric-label">Застройщики с максимальным баллом</span>
         <span class="progress" aria-hidden="true"><span id="builders-progress"></span></span>
         <span class="card-foot"><strong id="builders-status"></strong><span id="builders-total"></span></span>
-        <span class="card-action">Весь рейтинг <span aria-hidden="true">›</span></span>
+        <span class="card-action">Весь рейтинг</span>
       </button>
     </div>
 
@@ -77,7 +77,7 @@
 
   <main id="exec-screen" class="wrap exec-screen" hidden>
   <header class="exec-head page-intro">
-    <div class="page-copy"><p class="eyebrow">02 / ПОРУЧЕНИЯ</p><h1 tabindex="-1" id="exec-title">Контроль исполнения</h1><p id="exec-fresh"></p></div>
+    <div class="page-copy"><p class="eyebrow">КОНТРОЛЬ ИСПОЛНЕНИЯ</p><h1 tabindex="-1" id="exec-title">Поручения</h1><p id="exec-fresh"></p></div>
     <details class="exec-more">
       <summary aria-label="Действия и фильтры" title="Действия и фильтры"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="2" fill="currentColor"/><circle cx="16" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="17" r="2" fill="currentColor"/></svg> Фильтры</summary>
       <dialog class="filter-sheet" aria-labelledby="filter-title"><div class="sheet-handle" aria-hidden="true"></div><div class="sheet-head"><div><p class="eyebrow">НАСТРОЙКА ВИДА</p><h2 id="filter-title">Фильтры поручений</h2></div><button type="button" class="sheet-close" aria-label="Закрыть фильтры">×</button></div><div class="exec-more-panel">
@@ -94,7 +94,7 @@
   </header>
   <p id="exec-status" role="status" aria-live="polite"></p>
   <div id="exec-content" hidden>
-    <section class="status-board" aria-labelledby="exec-priority-title"><h2 id="exec-priority-title">Состояние поручений</h2><div id="exec-kpis" class="exec-kpis"></div></section>
+    <section class="status-board" aria-labelledby="exec-priority-title"><h2 id="exec-priority-title">В фокусе</h2><div id="exec-kpis" class="exec-kpis"></div></section>
     <section aria-labelledby="exec-list-title">
       <div class="exec-list-bar">
         <h2 id="exec-list-title" tabindex="-1"><button type="button" id="exec-register-toggle" aria-expanded="true" aria-controls="exec-register"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m3.5 6 4.5 4 4.5-4"/></svg> Поручения <span id="exec-count" aria-live="polite"></span></button></h2>

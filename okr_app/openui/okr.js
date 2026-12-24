@@ -22,7 +22,7 @@ function set(id, text) {
 }
 
 function progress(id, value) {
-  get(id).style.width = `${Math.min(100, Math.max(0, value))}%`;
+  const pct=Math.min(100,Math.max(0,value)); get(id).style.width = pct+"%"; get(id).parentElement.style.setProperty("--score",pct+"%"); get(id).parentElement.dataset.percent=numbers.format(pct)+"%";
 }
 
 function cardTone(name, tone) {
@@ -38,6 +38,20 @@ function renderChart(values) {
   const quarters = ["I", "II", "III", "IV"];
   const max = Math.max(...values, 1);
   let selection = -1;
+  const svgNS="http://www.w3.org/2000/svg";
+  const svg=document.createElementNS(svgNS,"svg"); svg.setAttribute("class","luminous-plot"); svg.setAttribute("viewBox","0 0 400 150");svg.setAttribute("preserveAspectRatio","none");svg.setAttribute("aria-hidden","true");
+  const plot=(tag,attrs,parent=svg)=>{const n=document.createElementNS(svgNS,tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,String(v));parent.append(n);return n;};
+  const points=values.map((v,i)=>[50+i*100,132-v/max*112]);
+  const defs=plot("defs",{}); const grad=plot("linearGradient",{id:"plot-fill",x1:"0",y1:"0",x2:"0",y2:"1"},defs);plot("stop",{offset:"0%","stop-color":"#65a5ff","stop-opacity":".29"},grad);plot("stop",{offset:"100%","stop-color":"#65a5ff","stop-opacity":"0"},grad);
+  for(const y of [20,57,95,132])plot("line",{x1:0,x2:400,y1:y,y2:y,stroke:"#a6bfeb","stroke-opacity":".13","stroke-width":".7","stroke-dasharray":"3 5"});
+  const d=points.map(([x,y],i)=>(i?"L":"M")+x+" "+y).join(" ");
+  plot("path",{d:d+" L350 145 L50 145 Z",fill:"url(#plot-fill)"});
+  plot("path",{d,fill:"none",stroke:"#7bacff","stroke-width":"8","stroke-linecap":"round","stroke-linejoin":"round",opacity:".12"});
+  plot("path",{d,fill:"none",stroke:"#a9d8ff","stroke-width":"2.2","stroke-linecap":"round","stroke-linejoin":"round","vector-effect":"non-scaling-stroke"});
+  points.forEach(([x,y])=>plot("circle",{cx:x,cy:y,r:3.1,fill:"#c2dfff",stroke:"#263653","stroke-width":"1.3"}));
+  const indicator=plot("line",{x1:50,x2:50,y1:4,y2:145,stroke:"#a5c9ff","stroke-opacity":".65","stroke-width":"1.2"});
+  const halo=plot("circle",{cx:50,cy:132,r:10,fill:"#85bdff","fill-opacity":".19"});
+  const marker=plot("circle",{cx:50,cy:132,r:5,fill:"#e7f6ff",stroke:"#83baff","stroke-width":"2"});
   let dragging = null;
   chart.setAttribute("aria-label", "Выдано ЗОС по кварталам");
   const buttons = values.map((value, i) => {
@@ -61,6 +75,7 @@ function renderChart(values) {
   });
   function select(index, announce=true) {
     selection=index;
+    const [x,y]=points[index];indicator.setAttribute("x1",x);indicator.setAttribute("x2",x);for(const n of [halo,marker]){n.setAttribute("cx",x);n.setAttribute("cy",y);}
     buttons.forEach((b,i)=>b.setAttribute("aria-pressed", String(i===index)));
     const label=document.createElement("small");
     label.textContent=quarters[index]+" квартал · ЗОС";
@@ -73,7 +88,7 @@ function renderChart(values) {
       return d<best.d?{i,d}:best;
     },{i:0,d:Infinity}).i;
   }
-  chart.replaceChildren(...buttons);
+  chart.replaceChildren(svg,...buttons);
   chart.onpointerdown = e => {
     if (!e.isPrimary || e.button !== 0) return;
     dragging={id:e.pointerId,x:e.clientX,y:e.clientY,initial:selection,active:false};
