@@ -137,7 +137,12 @@ class Viewer:
     assigned_reviewer: bool = False
 
     def can_view(self, task: Assignment) -> bool:
-        return self.can_edit(task) or self.service_manager or self.can_publish(task) or self.can_review(task)
+        return (self.can_edit(task) or self.service_manager or self.can_publish(task)
+                or self.can_review(task) or self.is_closed_task_author(task))
+
+    def is_closed_task_author(self, task: Assignment) -> bool:
+        return bool(self.employee_id and task.author == self.employee_id and not task.author_invalid
+                    and task.published and task.state == CLOSED)
 
     def can_publish(self, task: Assignment) -> bool:
         if (self.manager or self.service_manager) and self.can_review(task):

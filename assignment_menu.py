@@ -228,6 +228,8 @@ def detail(data: reports.Overview, task_id: str, page: int = 0) -> Response:
                 title = f"✏️ Доработать {kind.lower()} отчёт"
             rows.append([(title, f"assignments:{action}:{task.id}")])
         rows.append([("💬 Оставить комментарий", f"assignments:comment:{task.id}")])
+    if data.viewer.is_closed_task_author(task) and reports.final_summary(task, data.by_task[task.id]):
+        rows.append([("📋 Итоговая сводка", f"assignments:summary:{task.id}")])
     if linked:
         lines.append(f"\nОтчёты · {len(linked)}. Выберите отчёт для просмотра.")
         def label(r: reports.Report):
@@ -261,11 +263,37 @@ def full_text(task: a.Assignment, page: int) -> Response:
     return title + "\n\n" + task.full_text[start:start + TEXT_PAGE_SIZE], [*rows, back(f"assignments:task:{task.id}")], ""
 
 
+def summary_card(data: reports.Overview, task_id: str, page: int = 0) -> Response:
+    task = data.task(task_id)
+    if not data.viewer.is_closed_task_author(task):
+        raise PermissionError
+    items = reports.final_summary(task, data.by_task[task.id])
+    if not items:
+        raise reports.WorkflowError("Принятая итоговая сводка пока недоступна.")
+    start = min(page, (len(items) - 1) // PAGE_SIZE) * PAGE_SIZE
+    required = sum(item.scope != reports.MATERIALS for item in items)
+    lines = ["Итоговая сводка · поручение закрыто", task.title[:250], f"Принято итоговых отчётов — {required}"]
+    if len(items) != required:
+        lines.append(f"Принято материалов — {len(items) - required}")
+    for item in items[start:start + PAGE_SIZE]:
+        name = reports.report_submitter(task, item)[:100]
+        kind = item.scope or "Итоговый отчёт"
+        text = " ".join(item.result.split())
+        lines += [f"\n{name} · {kind.lower()}"]
+        if text:
+            lines.append(text[:300] + ("…" if len(text) > 300 else ""))
+        if item.reviewer:
+            lines.append(f"Принял(а) {item.reviewer[:100]} · {a.format_day(item.decided)}")
+    rows = _page(items, page, f"assignments:summary:{task.id}", lambda item: (
+        f"📄 {reports.report_submitter(task, item)}"[:95], f"assignments:report:{item.id}",
+    ))
+    return "\n".join(lines), [*rows, [("Открыть поручение", f"assignments:task:{task.id}")], back("assignments:archive")], ""
+
+
 def report_card(data: reports.Overview, report_id: str) -> Response:
     r = data.report(report_id)
     task = data.task(r.task_id)
-    submitter = next((p.name for p in (*task.participants, *task.former_participants)
-                      if p.id == r.participant_id), task.employee)
+    submitter = reports.report_submitter(task, r)
     lines = [task.title[:240], f"{r.kind} отчёт · {r.status}", f"Сдал(а) — {submitter[:120]}"]
     if r.scope:
         lines.append(r.scope)
@@ -295,7 +323,10 @@ def report_card(data: reports.Overview, report_id: str) -> Response:
                      [("↩️ Вернуть на доработку", f"assignments:return:{r.id}:{r.version}")]]
         elif r.kind == a.FINAL and r.status == a.ACCEPTED and reports.ready_to_close(task, data.by_task[task.id]):
             rows.append([("✅ Закрыть поручение", f"assignments:accept:{r.id}:{r.version}")])
-    return "\n".join(lines), [*rows, back(f"assignments:task:{task.id}")], ""
+    back_action = f"assignments:task:{task.id}"
+    if data.viewer.is_closed_task_author(task) and reports.final_summary(task, data.by_task[task.id]):
+        back_action = f"assignments:summary:{task.id}"
+    return "\n".join(lines), [*rows, back(back_action)], ""
 
 
 def _preview(draft: reports.Draft, notice: str = "") -> Response:
@@ -426,8 +457,10 @@ def response(client: ditable.Ditable, user_id: str, choice: Request, token: str)
         if not data.viewer.can_edit(task) or task.state != a.ACTIVE:
             raise PermissionError
         return "Отправьте комментарий одним сообщением.", [back(f"assignments:task:{task.id}")], task.id
-    if op in {"task", "ready", "active", "text"}:
+    if op in {"task", "ready", "active", "text", "summary"}:
         page = int(parts[3]) if len(parts) == 4 and re.fullmatch(r"[0-9]{1,6}", parts[3]) else 0
+        if op == "summary":
+            return summary_card(data, row_id, page)
         if op == "text":
             return full_text(data.task(row_id), page)
         return detail(data, row_id, page)

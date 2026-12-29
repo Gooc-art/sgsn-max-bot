@@ -16,7 +16,7 @@ import ditable
 import employee_registry
 
 
-OPEN = re.compile(r"assignment_notice:(task|report):([A-Za-z0-9_-]{1,48})")
+OPEN = re.compile(r"assignment_notice:(task|report|summary):([A-Za-z0-9_-]{1,48})")
 OPEN_LIST = "assignment_notice:list"
 REMINDER_LABELS = {7: "Через 7 дней", 3: "Через 3 дня", 2: "Через 2 дня", 1: "Завтра"}
 STATUS_LABELS = {
@@ -37,7 +37,7 @@ class Notice:
     due: str = ""
 
     def signature(self) -> str:
-        if self.key.startswith("digest:"):
+        if self.key.startswith(("digest:", "summary:")):
             return self.key
         value = "\n".join((self.text, self.action, self.revision))
         return hashlib.sha256(value.encode()).hexdigest() + (":" + self.due if self.due else "")
@@ -73,6 +73,8 @@ def claim(base: str, notice: Notice, user_id: str, now: int) -> tuple[bool, bool
             "SELECT user_id, signature, state, attempt FROM assignment_notices WHERE base=? AND notice=?",
             (base, notice.key),
         ).fetchone()
+        if row and notice.key.startswith("summary:") and row[2] not in {"pending", "blocked"}:
+            return False, False, ""
         same_recipient = bool(row and row[0] == user_id)
         same = same_recipient and row[1] == signature
         if same and (row[2] not in {"pending", "blocked"} or row[3] > now):
@@ -174,6 +176,8 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
 
     notices = []
     waiting = defaultdict(list)
+    report_groups = defaultdict(list)
+    candidates = reports.summary_ready_ids(client.base_uuid)
     for row in client.list_rows(a.REPORTS):
         task = tasks.get(a.one_link(row.get("Поручение")))
         if not task or not a.ROW_ID.fullmatch(row["_id"]):
@@ -183,6 +187,8 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
             continue
         report, author = parsed
         waiting[(task.id, author)].append(report)
+        if task.id in candidates:
+            report_groups[task.id].append(report)
         if report.status == a.PENDING and task.id in active:
             eligible = sorted((viewer for viewer in viewers.values() if viewer.can_review(task)),
                               key=lambda viewer: (viewer.service_manager, viewer.employee_id))
@@ -224,11 +230,27 @@ def collect(client: ditable.Ditable, admitted: set[str], now: datetime) -> tuple
         members = {p.employee_id: p for p in _people(task)}
         if task.id in active:
             notices.extend(_assignment(task, person) for person in members.values())
+        summary = reports.final_summary(task, report_groups[task.id]) if task.id in candidates else []
+        send_summary = bool(summary and not task.author_invalid and task.author in viewers)
+        if send_summary:
+            total = sum(item.scope != reports.MATERIALS for item in summary)
+            materials = len(summary) - total
+            lines = ["Итоговая сводка · поручение закрыто", task.title[:250], f"Принято итоговых отчётов — {total}"]
+            if materials:
+                lines.append(f"Принято материалов — {materials}")
+            for item in summary[:8]:
+                name = reports.report_submitter(task, item)[:100]
+                result = " ".join(item.result.split())[:120]
+                lines.append(f"• {name}" + (f" — {result}" if result else " · принято"))
+            if len(summary) > 8:
+                lines.append("Остальные результаты — в карточке сводки.")
+            notices.append(Notice(f"summary:{task.id}", task.id, task.author, "\n".join(lines),
+                                  f"assignment_notice:summary:{task.id}", "Открыть итоговую сводку"))
         for employee_id in recipients[task.id]:
             if task.state == a.CANCELLED or employee_id not in members:
                 notices.append(Notice(f"removed:{task.id}:{employee_id}", task.id, employee_id,
                                       "Назначение отменено.\n" + task.title[:250], OPEN_LIST, "Мои поручения"))
-            elif task.state == a.CLOSED:
+            elif task.state == a.CLOSED and not (send_summary and employee_id == task.author):
                 notices.append(Notice(f"closed:{task.id}:{employee_id}", task.id, employee_id,
                                       "Поручение закрыто.\n" + task.title[:250],
                                       f"assignment_notice:task:{task.id}", "Открыть поручение"))

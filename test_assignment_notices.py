@@ -214,3 +214,76 @@ class AssignmentNoticesTest(unittest.TestCase):
                     if notice.employee_id == "e1" and notice.key.startswith("digest:"))
         self.assertNotIn("25.01.2027", text)
         self.assertIn("26.01.2027", text)
+
+    def test_publisher_receives_one_summary_after_all_individual_finals_are_accepted(self):
+        self.rows[a.EMPLOYEES].append({"_id": "boss", "ФИО": "Постановщик", a.MAX_ID: "40"})
+        self.allowed.add("40")
+        self.task.update({a.AUTHOR_LINK: link("boss"), a.REVIEWER_LINK: link("e3"), a.PUBLICATION: a.PUBLISHED,
+                          a.REPORT_MODE: a.INDIVIDUAL})
+        self.task.pop(a.REPORTER)
+        file_url = bot.ditable.ORIGIN + "/workspace/demo/asset/files/act.pdf"
+        for index in (1, 2):
+            self.rows[a.REPORTS].append({
+                "_id": f"r{index}", "Поручение": link("t1"), r.PARTICIPANT_LINK: link(f"p{index}"),
+                r.SCOPE: r.PERSONAL, "Вид": a.FINAL, "Проверка": a.PENDING, "Результат": f"Готово {index}",
+                "Ссылка РСЭД": "https://example.test/result", "Файлы": [{"name": "Акт.pdf", "url": file_url}],
+            })
+
+        def update(table, changes):
+            for change in changes:
+                row = next(item for item in self.rows[table] if item["_id"] == change["row_id"])
+                row.update(change["row"])
+
+        self.client.update_rows.side_effect = update
+        self.send_all()
+        self.send.reset_mock()
+        for index in (1, 2):
+            data = r.overview(self.client, "30")
+            report = data.report(f"r{index}")
+            draft = r.review(data, "30", report.id, report.version, a.ACCEPTED)
+            r.save(self.client, "30", draft, "fixture")
+            self.send_all()
+            summaries = [call for call in self.send.call_args_list if call.args[0]["user_id"] == "40"]
+            self.assertEqual(len(summaries), index - 1)
+        self.assertIn("Готово 1", summaries[0].args[1])
+        self.assertIn("Готово 2", summaries[0].args[1])
+        self.assertEqual(summaries[0].args[2][0][0][1], "assignment_notice:summary:t1")
+
+        data = r.overview(self.client, "40")
+        card, buttons, _ = bot.assignment_menu.summary_card(data, "t1")
+        self.assertIn("Принято итоговых отчётов — 2", card)
+        self.assertIn("Принял(а) Проверяющий", card)
+        self.assertIn("assignments:report:r2", str(buttons))
+        _, report_buttons, _ = bot.assignment_menu.report_card(data, "r1")
+        self.assertIn(file_url, str(report_buttons))
+        self.assertNotIn("assignments:accept:", str(report_buttons))
+        other = r.overview(self.client, "10")
+        with self.assertRaises(PermissionError):
+            bot.assignment_menu.summary_card(other, "t1")
+        with self.assertRaises(PermissionError):
+            other.report("r2")
+
+        self.send.reset_mock()
+        n.recover()
+        self.send_all()
+        self.send.assert_not_called()
+
+    def test_shared_summary_requires_the_accepted_common_final_and_excludes_old_archives(self):
+        self.task.update({a.AUTHOR_LINK: link("e3"), a.PUBLICATION: a.PUBLISHED, "Состояние": a.CLOSED})
+        common = {"_id": "r1", "Поручение": link("t1"), r.PARTICIPANT_LINK: link("p1"),
+                  r.SCOPE: r.SHARED, "Вид": a.FINAL, "Проверка": a.ACCEPTED, "Результат": "Свод готов"}
+        self.rows[a.REPORTS] = [common, {
+            **common, "_id": "r2", r.PARTICIPANT_LINK: link("p2"),
+            r.SCOPE: r.MATERIALS, "Проверка": a.REVISION, "Результат": "Черновые материалы",
+        }]
+        self.send_all()
+        self.assertFalse(any("Итоговая сводка" in call.args[1] for call in self.send.call_args_list))
+        r.record_summary_ready("fixture", "t1")
+        common["Проверка"] = a.PENDING
+        self.send_all()
+        self.assertFalse(any(call.args[0]["user_id"] == "30" for call in self.send.call_args_list))
+        common["Проверка"] = a.ACCEPTED
+        self.send_all()
+        [summary] = [call for call in self.send.call_args_list if call.args[0]["user_id"] == "30"]
+        self.assertIn("Свод готов", summary.args[1])
+        self.assertNotIn("Черновые материалы", summary.args[1])

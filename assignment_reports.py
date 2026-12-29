@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import assignment_files
 import assignments as a
 import ditable
+import employee_registry
 
 SCOPE = "Что сдаётся"
 PERSONAL = "Личный отчёт"
@@ -100,6 +101,8 @@ class Overview:
     def can_read_report(self, report: Report) -> bool:
         task = self.task(report.task_id)
         if self.viewer.service_manager or self.viewer.can_review(task):
+            return True
+        if self.viewer.is_closed_task_author(task) and report in final_summary(task, self.by_task[task.id]):
             return True
         if not task.participants:
             return self.viewer.can_edit(task)
@@ -295,6 +298,52 @@ def ready_to_close(task: a.Assignment, reports: list[Report], accepted_id: str =
     return not task.participants and ("", "") in finals
 
 
+def final_summary(task: a.Assignment, items: list[Report]) -> list[Report]:
+    """Approved final reports and materials for the current assignment team."""
+    if (task.state != a.CLOSED or not task.published or task.participant_conflict
+            or not ready_to_close(task, items)):
+        return []
+    participants = {person.id: person for person in task.participants}
+    approved = {}
+    for item in sorted(items, key=lambda report: (report.decided, report.submitted, report.id)):
+        if item.kind != a.FINAL or item.status != a.ACCEPTED or item.task_id != task.id:
+            continue
+        if participants:
+            person = participants.get(item.participant_id)
+            if person is None or item.scope != report_scope(task, person):
+                continue
+        elif item.participant_id or item.scope:
+            continue
+        approved[item.participant_id] = item
+    return sorted(approved.values(), key=lambda item: (
+        item.scope == MATERIALS, report_submitter(task, item).casefold(), item.id,
+    ))
+
+
+def report_submitter(task: a.Assignment, item: Report) -> str:
+    return next((person.name for person in (*task.participants, *task.former_participants)
+                 if person.id == item.participant_id), task.employee)
+
+
+def _summary_schema(connection) -> None:
+    connection.execute("""CREATE TABLE IF NOT EXISTS assignment_summary_ready (
+        base TEXT NOT NULL, assignment TEXT NOT NULL, PRIMARY KEY(base, assignment))""")
+
+
+def record_summary_ready(base: str, task_id: str) -> None:
+    with employee_registry.database() as connection:
+        _summary_schema(connection)
+        connection.execute("INSERT OR IGNORE INTO assignment_summary_ready VALUES (?, ?)", (base, task_id))
+
+
+def summary_ready_ids(base: str) -> set[str]:
+    with employee_registry.database() as connection:
+        _summary_schema(connection)
+        return {row[0] for row in connection.execute(
+            "SELECT assignment FROM assignment_summary_ready WHERE base = ?", (base,),
+        )}
+
+
 def update_participant(client: ditable.Ditable, person_id: str, status: str) -> None:
     if person_id:
         client.update_rows(a.PARTICIPANTS, [{"row_id": person_id, "row": {a.PARTICIPANT_STATUS: status}}])
@@ -355,6 +404,10 @@ def save(client: ditable.Ditable, user_id: str, draft: Draft, token: str) -> str
                 if person.status != participant_status:
                     update_participant(client, draft.participant_id, participant_status)
             if changes and changes.get(a.PROGRESS) != task.progress:
+                if changes.get("Состояние") == a.CLOSED and task.published:
+                    # Record the notification intent before the remote write. The
+                    # worker still checks the closed state and approvals before sending.
+                    record_summary_ready(client.base_uuid, task.id)
                 client.update_rows(a.TASKS, [{"row_id": task.id, "row": changes}])
         except Exception:
             if "Состояние" in changes:
