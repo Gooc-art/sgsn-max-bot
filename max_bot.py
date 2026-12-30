@@ -110,6 +110,7 @@ class PdfMerge:
     owner: str
     files: list[tuple[str, int]] = field(default_factory=list)
     pending: bool = False
+    compare: bool = False
 
 
 @dataclass
@@ -667,6 +668,7 @@ def pdf_tool_buttons() -> list[list[tuple[str, str]]]:
         [("✂️ Вынуть листы из PDF", "pdf_extract")],
         [("📎 Склеить PDF", "pdf_merge")],
         [("🗜️ Сжать PDF", "pdf_compress")],
+        [("🔍 Сравнить два PDF", "pdf_compare")],
         [("🏠 Главное меню", "main")],
     ]
 
@@ -678,12 +680,16 @@ def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
     if task.pending:
         send_text(target, "Подождите, бот готовит PDF.")
         return
-    if action == "pdf_merge_run" and len(task.files) >= 2:
+    restart = "pdf_compare" if task.compare else "pdf_merge"
+    run = restart + "_run"
+    if action == run and len(task.files) >= 2:
         queue_pdf_job(target, sess, task, [])
         return
     try:
         added = [pdf_attachment(file) for file in target.get("_files", [])]
         files = [*task.files, *added]
+        if task.compare and (len(files) > 2 or sum(size for _, size in files) > pdf_pages.MAX_BYTES):
+            raise pdf_pages.PdfError("Для сравнения нужны два PDF общим размером до 64 МБ.")
         if len(files) > pdf_pages.MAX_MERGE_FILES or sum(size for _, size in files) > pdf_pages.MAX_BYTES:
             raise pdf_pages.PdfError(f"Можно склеить до {pdf_pages.MAX_MERGE_FILES} файлов общим размером до 64 МБ.")
     except ValueError as exc:
@@ -691,10 +697,18 @@ def handle_pdf_merge(target: dict, sess: Session, action: str) -> None:
         return
     task.files = files
     text = f"Добавлено файлов — {len(files)}. "
-    buttons = [[("🔄 Начать заново", "pdf_merge")], nav_buttons("pdf_tools")]
-    if len(files) >= 2:
+    buttons = [[("🔄 Начать заново", restart)], nav_buttons("pdf_tools")]
+    if task.compare:
+        if len(files) == 2:
+            text = "Обе версии получены. Нажмите «Сравнить»."
+            buttons.insert(0, [("🔍 Сравнить", run)])
+        elif files:
+            text = "Первая версия получена. Пришлите новый PDF."
+        else:
+            text = "Пришлите старый PDF, затем новый."
+    elif len(files) >= 2:
         text += "Пришлите ещё PDF или нажмите «Склеить»."
-        buttons.insert(0, [("📎 Склеить", "pdf_merge_run")])
+        buttons.insert(0, [("📎 Склеить", run)])
     else:
         text += "Пришлите ещё PDF. Нужно минимум два файла."
     show_menu(target, text, buttons)
@@ -715,7 +729,6 @@ def pdf_worker() -> None:
                 continue
             with tempfile.TemporaryDirectory(prefix="sgsn-pdf-") as temp:
                 if isinstance(document, PdfMerge):
-                    result = Path(temp) / "merged.pdf"
                     sources = []
                     remaining = pdf_pages.MAX_BYTES
                     deadline = time.monotonic() + pdf_pages.MERGE_DOWNLOAD_TIMEOUT_SECONDS
@@ -724,9 +737,15 @@ def pdf_worker() -> None:
                         pdf_pages.download(url, source, TOKEN, max_bytes=remaining, deadline=deadline)
                         remaining -= source.stat().st_size
                         sources.append(source)
-                    pdf_pages.merge_files(sources, result)
+                    if document.compare:
+                        result = Path(temp) / "pdf-comparison.txt"
+                        caption = pdf_pages.compare_files(*sources, result)
+                    else:
+                        result = Path(temp) / "merged.pdf"
+                        pdf_pages.merge_files(sources, result)
+                        caption = f"Готово. Склеено файлов — {len(sources)}."
                     if sess.pdf_merge is document and is_allowed(target):
-                        upload_and_send_file(target, result, f"Готово. Склеено файлов — {len(sources)}.")
+                        upload_and_send_file(target, result, caption)
                         with menu_lock:
                             if sess.pdf_merge is document:
                                 sess.pdf_merge = None
@@ -2085,7 +2104,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.pdf_document = None
 
     if sess.step == "pdf_merge":
-        if action == "pdf_merge_run" or not (payload or callback_id or text.startswith("/")):
+        if action in {"pdf_merge_run", "pdf_compare_run"} or not (payload or callback_id or text.startswith("/")):
             handle_pdf_merge(target, sess, action)
             return
         sess.step = ""
@@ -2146,18 +2165,26 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         show_case_watches(target, notice="Подписка отключена." if removed else "Этой подписки уже нет.")
     elif action.partition(" ")[0] in {"vacation", "/vacation", "/vacation_link", "/vacation_unlink"}:
         handle_vacation(target, sess, action)
-    elif action in {"pdf_tools", "pdf_extract", "pdf_merge", "pdf_compress"}:
+    elif action in {"pdf_tools", "pdf_extract", "pdf_merge", "pdf_compress", "pdf_compare"}:
         if target.get("chat_id") and not target.get("_private_chat"):
             send_text(target, "Откройте личный чат с ботом для работы с PDF.")
         elif action == "pdf_tools":
             sess.step = ""
             sess.consultation = None
             show_menu(target, "Работа с PDF", pdf_tool_buttons())
-        elif action == "pdf_merge":
+        elif action in {"pdf_merge", "pdf_compare"}:
             sess.step = "pdf_merge"
             sess.consultation = None
-            sess.pdf_merge = PdfMerge(normalize_user_id(target["user_id"]))
-            show_menu(target, "Пришлите от двух до десяти PDF в нужном порядке. Общий размер — до 64 МБ.", [nav_buttons("pdf_tools")])
+            compare = action == "pdf_compare"
+            sess.pdf_merge = PdfMerge(normalize_user_id(target["user_id"]), compare=compare)
+            if compare:
+                instruction = (
+                    "Пришлите старый PDF, затем новый. Сравнение работает по тексту. "
+                    f"В каждом файле до {pdf_pages.MAX_PAGES} страниц, общий размер до 64 МБ."
+                )
+            else:
+                instruction = "Пришлите от двух до десяти PDF в нужном порядке. Общий размер — до 64 МБ."
+            show_menu(target, instruction, [nav_buttons("pdf_tools")])
         else:
             sess.step = action
             sess.consultation = None

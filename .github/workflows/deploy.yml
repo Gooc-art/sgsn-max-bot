@@ -32,6 +32,8 @@ jobs:
       - name: Deploy locally
         run: |
           set -eu
+          command -v pdftotext
+          command -v prlimit
           if [ ! -d "$HOME/sgsn-max-bot/.git" ]; then
             git clone https://github.com/Gooc-art/sgsn-max-bot.git "$HOME/sgsn-max-bot"
           fi

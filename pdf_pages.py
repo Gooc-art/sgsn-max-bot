@@ -6,12 +6,14 @@ import subprocess
 import time
 import urllib.parse
 import urllib.request
+from difflib import SequenceMatcher
 from pathlib import Path
 
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_PAGES = 100
 MAX_MERGE_FILES = 10
+MAX_COMPARE_TEXT_BYTES = 8 * 1024 * 1024
 MERGE_DOWNLOAD_TIMEOUT_SECONDS = 90
 MEDIA_DOMAINS = ("max.ru", "oneme.ru", "okcdn.ru")
 DOWNLOAD_TIMEOUT_SECONDS = 45
@@ -112,6 +114,125 @@ def page_count(source: Path, deadline: float) -> int:
     if not count:
         raise PdfError("Не удалось определить количество страниц PDF.")
     return int(count[1])
+
+
+def comparison_text(source: Path, deadline: float) -> list[str]:
+    count = page_count(source, deadline)
+    if count > MAX_PAGES:
+        raise PdfError(f"Для сравнения в каждом PDF должно быть не больше {MAX_PAGES} страниц.")
+    extracted = source.with_suffix(".txt")
+    try:
+        run_pdf(
+            deadline, "prlimit", f"--fsize={MAX_COMPARE_TEXT_BYTES}", "--",
+            "pdftotext", "-layout", "-enc", "UTF-8", str(source), str(extracted),
+        )
+    except PdfError:
+        if extracted.exists() and extracted.stat().st_size >= MAX_COMPARE_TEXT_BYTES:
+            raise PdfError("В PDF слишком много текста для сравнения. Разделите документ на части.") from None
+        raise
+    if extracted.stat().st_size >= MAX_COMPARE_TEXT_BYTES:
+        raise PdfError("В PDF слишком много текста для сравнения. Разделите документ на части.")
+    raw_pages = extracted.read_text(encoding="utf-8").split("\f")
+    if len(raw_pages) != count + 1 or raw_pages[-1].strip():
+        raise PdfError("Не удалось извлечь текст с сохранением номеров страниц PDF.")
+    return [" ".join(page.split()) for page in raw_pages[:-1]]
+
+
+def compare_page_pairs(old: list[str], new: list[str]) -> list[tuple[int, int]]:
+    """Pair pages in order, favoring similar text when a block gains or loses pages."""
+    if len(old) == len(new):
+        return [(index, index) for index in range(len(old))]
+    if not old or not new:
+        return []
+    if len(old) > len(new):
+        return [(j, i) for i, j in compare_page_pairs(new, old)]
+
+    def words(page: str) -> set[str]:
+        return set((page[:1000] + " " + page[-1000:]).casefold().split())
+
+    old_words = [words(page) for page in old]
+    new_words = [words(page) for page in new]
+    scores = [[0.0] * (len(new) + 1) for _ in range(len(old) + 1)]
+    pair_here = set()
+    for i, left in enumerate(old_words, 1):
+        for j in range(i, len(new) + 1):
+            right = new_words[j - 1]
+            similarity = 2 * len(left & right) / max(1, len(left) + len(right))
+            paired = scores[i - 1][j - 1] + similarity
+            if j == i or paired > scores[i][j - 1]:
+                scores[i][j] = paired
+                pair_here.add((i, j))
+            else:
+                scores[i][j] = scores[i][j - 1]
+
+    pairs = []
+    i = len(old)
+    for j in range(len(new), 0, -1):
+        if (i, j) in pair_here:
+            pairs.append((i - 1, j - 1))
+            i -= 1
+    return pairs[::-1]
+
+
+def compare_files(before: Path, after: Path, report: Path) -> str:
+    deadline = time.monotonic() + PROCESS_TIMEOUT_SECONDS
+    old = comparison_text(before, deadline)
+    new = comparison_text(after, deadline)
+    # Empty pages have no text to match against, so give each version a different marker.
+    matcher = SequenceMatcher(
+        None, [page or None for page in old], [page or False for page in new], autojunk=False,
+    )
+    unchanged = 0
+    added, removed, changed, unchecked = [], [], [], []
+    for kind, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if kind == "equal":
+            unchanged += old_end - old_start
+            continue
+        pairs = compare_page_pairs(old[old_start:old_end], new[new_start:new_end])
+        paired_old = {old_start + i for i, _ in pairs}
+        paired_new = {new_start + j for _, j in pairs}
+        for old_offset, new_offset in pairs:
+            i, j = old_start + old_offset, new_start + new_offset
+            label = f"Страница {i + 1} → {j + 1}"
+            if not old[i] or not new[j]:
+                unchecked.append(label)
+                continue
+            common = next(
+                (pos for pos, (a, b) in enumerate(zip(old[i], new[j])) if a != b),
+                min(len(old[i]), len(new[j])),
+            )
+            start = max(0, common - 40)
+            changed.append(
+                f"{label}\nБыло: {old[i][start:common + 120]}\nСтало: {new[j][start:common + 120]}"
+            )
+        removed.extend(str(i + 1) for i in range(old_start, old_end) if i not in paired_old)
+        added.extend(str(j + 1) for j in range(new_start, new_end) if j not in paired_new)
+
+    caption = (
+        f"Сравнение PDF: {len(old)} → {len(new)} стр.\n"
+        f"Текст совпал — {unchanged}\n"
+        f"Текст изменился — {len(changed)}\n"
+        f"Добавлено страниц — {len(added)}\n"
+        f"Удалено страниц — {len(removed)}"
+    )
+    if unchecked:
+        caption += f"\nНе удалось сравнить текст — {len(unchecked)}"
+    details = [
+        caption,
+        "Номера страниц считаются от начала файла. Страницы сопоставлены по порядку "
+        "с учётом совпадений текста. Перестановка может отразиться как удаление и добавление. "
+        "Изображения, сканы без текстового слоя и оформление не сравниваются.",
+    ]
+    if added:
+        details.append(f"Добавленные страницы (новый PDF): {', '.join(added)}")
+    if removed:
+        details.append(f"Удалённые страницы (старый PDF): {', '.join(removed)}")
+    if unchecked:
+        details.append("Нет текста в одной или обеих версиях:\n" + "\n".join(unchecked))
+    if changed:
+        details.append("Изменения текста и фрагменты первого различия:\n\n" + "\n\n".join(changed))
+    report.write_text("\n\n".join(details) + "\n", encoding="utf-8-sig")
+    return caption
 
 
 def compress_file(source: Path, destination: Path) -> bool:

@@ -803,6 +803,57 @@ class MaxBotTest(unittest.TestCase):
         self.assertEqual(merged, [(target, "".join(urls).encode())])
         self.assertIsNone(b.get_session(target).pdf_merge)
 
+    def test_pdf_compare_requires_two_versions_and_sends_a_page_report(self):
+        target = {"user_id": 42, "chat_id": 84, "_private_chat": True}
+        files = [
+            {"filename": f"{i}.pdf", "payload": {"url": f"https://fu.oneme.ru/{i}.pdf"}, "size": 512}
+            for i in range(1, 4)
+        ]
+        pending = queue.Queue()
+        sent = []
+
+        def capture_report(recipient, path, caption):
+            sent.append((recipient, path.read_text(encoding="utf-8-sig"), caption))
+
+        with (
+            mock.patch.object(b, "show_menu") as menu,
+            mock.patch.object(b, "ack_callback"),
+            mock.patch.object(b, "send_text") as reply,
+            mock.patch.object(b, "pdf_queue", pending),
+            mock.patch.object(b.pdf_pages, "download", side_effect=lambda url, path, *_args, **_kw: path.write_text(url)),
+            mock.patch.object(b.pdf_pages, "comparison_text", side_effect=[
+                ["Начало", "Срок работ истекает 10 мая", "", "Приложения", "Устаревший раздел", "Конец"],
+                ["Начало", "Новый раздел", "Срок работ истекает 15 мая", "", "Приложения", "Конец"],
+            ]) as extract,
+            mock.patch.object(b, "upload_and_send_file", side_effect=capture_report),
+        ):
+            b.handle(target, "", "pdf_tools", "tools")
+            self.assertIn([("🔍 Сравнить два PDF", "pdf_compare")], menu.call_args.args[2])
+            b.handle(target, "", "pdf_compare", "compare")
+            b.handle({**target, "_files": files[:1]}, "")
+            b.handle(target, "", "pdf_compare_run", "early")
+            self.assertTrue(pending.empty())
+            b.handle({**target, "_files": files[1:]}, "")
+            self.assertIn("два PDF", reply.call_args.args[1])
+            b.handle({**target, "_files": files[1:2]}, "")
+            b.handle(target, "", "pdf_merge_run", "wrong-operation")
+            self.assertTrue(pending.empty())
+            b.handle(target, "", "pdf_compare_run", "compare-run")
+            job = pending.get_nowait()
+            with mock.patch.object(pending, "get", side_effect=[job, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.pdf_worker()
+
+        self.assertEqual([call.args[0].name for call in extract.call_args_list], ["input-1.pdf", "input-2.pdf"])
+        recipient, report, caption = sent[0]
+        self.assertEqual(recipient, target)
+        self.assertIn("Текст изменился — 1", caption)
+        self.assertIn("Добавленные страницы (новый PDF): 2", report)
+        self.assertIn("Удалённые страницы (старый PDF): 5", report)
+        self.assertIn("Страница 2 → 3", report)
+        self.assertIn("Страница 3 → 4", report)
+        self.assertIsNone(b.get_session(target).pdf_merge)
+
     def test_pdf_compression_returns_only_a_smaller_copy(self):
         target = {"user_id": 42}
         file = {"filename": "scan.pdf", "payload": {"url": "https://fu.oneme.ru/scan.pdf"}, "size": 4096}
