@@ -71,6 +71,7 @@ class ExcelBuilderTest(unittest.TestCase):
                 results.append(list(workbook["Таблица"].values)[0])
 
         with (
+            mock.patch.object(bot, "EXCEL_TOOLS_ENABLED", True),
             mock.patch.object(bot, "is_allowed", return_value=True),
             mock.patch.object(bot, "show_menu") as menu,
             mock.patch.object(bot.employee_registry, "chat_menu", return_value=None),

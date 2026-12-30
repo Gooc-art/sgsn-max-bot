@@ -52,6 +52,7 @@ from inspector_pdf import write_inspector_pdf
 from sud_export import COURTS, write_xlsx
 
 
+EXCEL_TOOLS_ENABLED = False
 API_BASE = os.environ.get("MAX_API_BASE", "https://platform-api2.max.ru")
 TOKEN = os.environ.get("MAX_TOKEN", "")
 MAX_DAYS = int(os.environ.get("SGSN_MAX_DAYS", os.environ.get("SUD_MAX_DAYS", "45")))
@@ -1218,7 +1219,8 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
         [POLLS_BUTTON],
     ]
     if not target.get("chat_id") or target.get("_private_chat"):
-        buttons.insert(4, [("📊 Работа с Excel", "excel_tools")])
+        if EXCEL_TOOLS_ENABLED:
+            buttons.insert(4, [("📊 Работа с Excel", "excel_tools")])
         buttons.append([("🏗️ Кабинет инспектора", "inspector")])
         buttons.append([("📋 Контроль исполнения", "assignment_control")])
         if can_view_okr(target) and (okr_link := okr_data.mini_app_link()):
@@ -2202,7 +2204,12 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.pdf_merge = None
         sess.case_lookup = None
         sess.case_choices.clear()
-        handle_excel(target, sess, action, "")
+        if EXCEL_TOOLS_ENABLED:
+            handle_excel(target, sess, action, "")
+        else:
+            sess.excel = None
+            sess.step = ""
+            show_menu(target, "Раздел «Работа с Excel» временно скрыт.", main_buttons(target))
         return
     if sess.step == "excel":
         if not (payload or callback_id or text.startswith("/")):
@@ -2498,7 +2505,8 @@ def main() -> int:
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
     threading.Thread(target=pdf_worker, daemon=True).start()
-    threading.Thread(target=excel_worker, daemon=True).start()
+    if EXCEL_TOOLS_ENABLED:
+        threading.Thread(target=excel_worker, daemon=True).start()
     threading.Thread(target=case_lookup_worker, daemon=True).start()
     threading.Thread(target=case_tracking_worker, daemon=True).start()
     for _ in range(2):

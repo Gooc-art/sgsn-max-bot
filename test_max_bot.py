@@ -276,7 +276,7 @@ class MaxBotTest(unittest.TestCase):
                             b.handle(target, "", payload, f"cb{i}")
 
         self.assertEqual(menus[0], [
-            "administrative", "consultant", "employee_id", "vacation", "pdf_tools", "excel_tools", "polls", "inspector", "assignment_control",
+            "administrative", "consultant", "employee_id", "vacation", "pdf_tools", "polls", "inspector", "assignment_control",
         ])
         self.assertEqual(menus[1], ["case_lookup", "case_watches", "period_current", "month", "period", "status", "cancel", "main"])
         self.assertEqual([call[0] for call in calls], ["POST", "PUT", "PUT", "PUT", "PUT", "PUT"])
@@ -1599,11 +1599,10 @@ class MaxBotTest(unittest.TestCase):
         finally:
             b.WORKER_COUNT = old_count
 
-        self.assertEqual(thread_cls.call_count, 12)
+        self.assertEqual(thread_cls.call_count, 11)
         self.assertEqual(thread_cls.call_args_list.count(mock.call(target=b.inspector_worker, daemon=True)), 2)
         thread_cls.assert_any_call(target=b.report_delivery_worker, daemon=True)
         thread_cls.assert_any_call(target=b.pdf_worker, daemon=True)
-        thread_cls.assert_any_call(target=b.excel_worker, daemon=True)
         thread_cls.assert_any_call(target=b.case_lookup_worker, daemon=True)
         thread_cls.assert_any_call(target=b.case_tracking_worker, daemon=True)
         thread_cls.assert_any_call(target=b.poll_worker, daemon=True)
