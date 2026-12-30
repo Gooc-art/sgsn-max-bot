@@ -61,7 +61,7 @@ def validate(file: dict) -> str:
     return name
 
 
-def _download(url: str, max_token: str) -> bytes:
+def download_max_file(url: str, max_token: str) -> bytes:
     host = pdf_pages.media_host(url)
     request = urllib.request.Request(url)
     if host == "max.ru" or host.endswith(".max.ru"):
@@ -154,7 +154,7 @@ def _send(client: ditable.Ditable, name: str, data: bytes) -> dict:
 def upload(client: ditable.Ditable, file: dict, max_token: str) -> dict:
     name = validate(file)
     try:
-        data = _download(file["payload"]["url"], max_token)
+        data = download_max_file(file["payload"]["url"], max_token)
         if file.get("size") and len(data) != file["size"]:
             raise FileError(INVALID_ATTACHMENT)
         if not _matches(_extension(name), data):

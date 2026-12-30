@@ -38,6 +38,7 @@ jobs:
             git clone https://github.com/Gooc-art/sgsn-max-bot.git "$HOME/sgsn-max-bot"
           fi
           git -C "$HOME/sgsn-max-bot" fetch origin main
+          /usr/bin/python3 -B scripts/install_excel_deps.py "$HOME/sgsn-max-bot/.xlsx-deps"
           git -C "$HOME/sgsn-max-bot" reset --hard origin/main
           chmod +x "$HOME/sgsn-max-bot/sud_export.py" "$HOME/sgsn-max-bot/weekly_sgsn_notify.py"
       - name: Restart SGSN MAX bot

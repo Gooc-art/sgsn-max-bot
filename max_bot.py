@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 import assignment_creation
 import assignment_details
+import assignment_files
 import assignment_menu
 import assignment_notices
 import assignment_reports
@@ -37,6 +38,7 @@ import case_search
 import case_tracking
 import ditable
 import employee_registry
+import excel_builder
 import gigachat
 import google_sheets
 import inspector_registry
@@ -135,6 +137,15 @@ class InspectorRequest:
 
 
 @dataclass
+class ExcelDraft:
+    source: str
+    file_url: str = ""
+    plan: dict | None = None
+    pending: bool = False
+    clarification: str = ""
+
+
+@dataclass
 class Session:
     step: str = ""
     prev_step: str = ""
@@ -146,6 +157,7 @@ class Session:
     consultation: Consultation | None = None
     employee_input: str = ""
     pdf_document: PdfDocument | None = None
+    excel: ExcelDraft | None = None
     pdf_merge: PdfMerge | None = None
     poll_draft: PollDraft | None = None
     case_lookup: CaseLookup | None = None
@@ -175,6 +187,7 @@ jobs: dict[str, Job] = {}
 job_queue: queue.Queue[Job] = queue.Queue()
 report_delivery_queue: queue.Queue[Job] = queue.Queue()
 consultation_queue: queue.Queue[tuple[dict, Consultation, str]] = queue.Queue(maxsize=8)
+excel_queue: queue.Queue[tuple[dict, Session, ExcelDraft, str]] = queue.Queue(maxsize=4)
 pdf_queue: queue.Queue[tuple[dict, Session, PdfDocument | PdfMerge, list[int]]] = queue.Queue(maxsize=4)
 case_lookup_queue: queue.Queue[tuple[dict, Session, CaseLookup]] = queue.Queue(maxsize=2)
 inspector_queue: queue.Queue[tuple[dict, Session, InspectorRequest]] = queue.Queue(maxsize=4)
@@ -784,6 +797,153 @@ def pdf_worker() -> None:
                 print(f"PDF reply error: {type(exc).__name__}", file=sys.stderr)
 
 
+def excel_buttons() -> list[list[tuple[str, str]]]:
+    return [
+        [(label, f"excel:{source}")] for source, label in excel_builder.SOURCES.items()
+    ] + [[("🏠 Главное меню", "main")]]
+
+
+def handle_excel(target: dict, sess: Session, action: str, message: str) -> None:
+    if target.get("chat_id") and not target.get("_private_chat"):
+        send_text(target, "Откройте личный чат с ботом для работы с Excel.")
+        return
+    if excel_builder.openpyxl is None:
+        show_menu(target, "Подготовка Excel временно недоступна.", [[("🏠 Главное меню", "main")]])
+        return
+    if action == "excel_tools":
+        sess.excel = None
+        sess.step = ""
+        show_menu(target, "Работа с Excel. Выберите источник таблицы.", excel_buttons())
+        return
+    if action.startswith("excel:"):
+        source = action.partition(":")[2]
+        if source not in excel_builder.SOURCES:
+            return
+        sess.excel = ExcelDraft(source)
+        sess.step = "excel"
+        prompts = {
+            "blank": 'Опишите таблицу. Например «Журнал выездов с выпадающим списком статусов» или «Столбцы: дата, объект, инспектор».',
+            "file": 'Пришлите XLSX до 10 МБ с шапкой в первой заполненной строке. Затем опишите результат. Например «Нужны ФИО, объект, срок. Отсортируй по фамилии».',
+            "objects": 'Опишите отчёт по своим объектам. Например «Нужны объект, организация, статус. Сводка по статусам».',
+            "checks": 'Укажите период и состав отчёта. Например «Март 2027. Нужны объект, мероприятие, плановый срок проверки. Отсортируй по сроку».',
+        }
+        show_menu(target, prompts[source], [nav_buttons("excel_tools")])
+        return
+    draft = sess.excel
+    if draft is None:
+        return
+    if draft.pending:
+        send_text(target, "Предыдущая таблица ещё готовится.")
+        return
+    if files := target.get("_files", []):
+        try:
+            if draft.source != "file" or len(files) != 1 or not assignment_files.validate(files[0]).lower().endswith(".xlsx"):
+                raise ValueError
+        except ValueError:
+            send_text(target, "Для вложений выберите «Из файла Excel» и пришлите один XLSX до 10 МБ.")
+            return
+        draft.file_url = files[0]["payload"]["url"]
+        draft.plan = None
+        draft.clarification = ""
+        if not message:
+            send_text(target, "Файл получен. Опишите, какие столбцы, порядок и сводку сделать.")
+            return
+    if draft.source == "file" and not draft.file_url:
+        send_text(target, "Сначала прикрепите файл XLSX.")
+        return
+    if not 0 < len(message) <= excel_builder.MAX_REQUEST:
+        send_text(target, "Опишите таблицу одним сообщением до 2 500 символов.")
+        return
+    draft.pending = True
+    try:
+        excel_queue.put_nowait((target, sess, draft, message))
+    except queue.Full:
+        draft.pending = False
+        send_text(target, "Бот уже готовит несколько таблиц. Попробуйте чуть позже.")
+
+
+def excel_worker() -> None:
+    while True:
+        target, sess, draft, message = excel_queue.get()
+        user_id = normalize_user_id(target.get("user_id"))
+        name = None
+
+        def can_deliver() -> bool:
+            return (sess.excel is draft and sess.step == "excel" and is_allowed(target)
+                    and (name is None or inspector_registry.confirmed_name(user_id) == name))
+
+        try:
+            if not can_deliver():
+                continue
+            today = datetime.now(ZoneInfo("Asia/Yekaterinburg")).date()
+            catalog = {}
+            sheets = {}
+            note = ""
+            if draft.source == "file":
+                try:
+                    data = assignment_files.download_max_file(draft.file_url, TOKEN)
+                except (OSError, ValueError):
+                    raise excel_builder.ExcelError("Не удалось загрузить XLSX. Прикрепите файл ещё раз.") from None
+                sheets = excel_builder.read_book(data)
+                catalog = {sheet: rows[0] for sheet, rows in sheets.items()}
+            elif draft.source in {"objects", "checks"}:
+                name = inspector_registry.confirmed_name(user_id)
+                if not name:
+                    raise excel_builder.ExcelError("Сначала подтвердите ФИО через «Получить ID» в главном меню.")
+                if draft.source == "objects":
+                    headers = inspector_registry.OBJECT_HEADERS
+                else:
+                    headers = [*inspector_registry.CHECK_HEADERS, "Инспектор"]
+                catalog = {excel_builder.SOURCES[draft.source]: headers}
+            instruction = message
+            if draft.clarification:
+                instruction = f"{message}. {draft.clarification}"
+            plan = excel_builder.make_plan(draft.source, instruction, catalog, draft.plan, today)
+            rows = sheets.get(plan.get("sheet"))
+            if name:
+                client = inspector_registry.connect()
+                objects = inspector_registry.load_objects(client, name)
+                if draft.source == "objects":
+                    rows = inspector_registry.object_rows(objects)
+                else:
+                    start = date.fromisoformat(plan["start"])
+                    end = date.fromisoformat(plan["end"])
+                    period = inspector_registry.Period(start, end, "")
+                    found, unknown = inspector_registry.checks_in_period(inspector_registry.check_rows(client, objects), period)
+                    rows = [headers, *[[*row, name] for row in found[1:]]]
+                    note = f"Период {start:%d.%m.%Y}–{end:%d.%m.%Y}. Строк без определённого периода — {unknown}."
+            if not can_deliver():
+                continue
+            with tempfile.TemporaryDirectory(prefix="sgsn-excel-") as temp:
+                result = Path(temp) / "report.xlsx"
+                count = excel_builder.write_report(result, plan, rows, today, note)
+                caption = f"📊 {plan['title']}\n"
+                caption += f"Строк в отчёте — {count}." if rows is not None else "Шаблон готов к заполнению."
+                if note:
+                    caption += f"\n{note}"
+                caption += '\nДля правки напишите, например «Добавь столбец "Примечание"».'
+                upload_and_send_files(target, [result], caption, can_deliver=can_deliver)
+                if can_deliver():
+                    draft.plan = plan
+                    draft.clarification = ""
+        except Exception as exc:
+            if isinstance(exc, (excel_builder.ExcelError, inspector_registry.RegistryError)):
+                reply = str(exc)
+                if draft.plan is None and not draft.clarification:
+                    draft.clarification = message
+            else:
+                print(f"Excel report error: {type(exc).__name__}", file=sys.stderr)
+                reply = "Не удалось подготовить Excel. Попробуйте ещё раз."
+            try:
+                if can_deliver():
+                    send_text(target, reply)
+            except Exception as delivery_error:
+                print(f"Excel reply error: {type(delivery_error).__name__}", file=sys.stderr)
+        finally:
+            draft.pending = False
+            excel_queue.task_done()
+
+
 def poll_vote_buttons(poll_id: str, options: list[str]) -> list[list[tuple[str, str]]]:
     return [[(option, f"poll_vote:{poll_id}:{index}")] for index, option in enumerate(options)]
 
@@ -1058,6 +1218,7 @@ def main_buttons(target: dict) -> list[list[tuple[str, str]]]:
         [POLLS_BUTTON],
     ]
     if not target.get("chat_id") or target.get("_private_chat"):
+        buttons.insert(4, [("📊 Работа с Excel", "excel_tools")])
         buttons.append([("🏗️ Кабинет инспектора", "inspector")])
         buttons.append([("📋 Контроль исполнения", "assignment_control")])
         if can_view_okr(target) and (okr_link := okr_data.mini_app_link()):
@@ -1959,7 +2120,8 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         sess.inspector_request = None
         sess.assignment_request = None
         sess.assignment_pending = ""
-        if sess.step in {"pdf_extract", "pdf_compress", "pdf_merge", "case_lookup"}:
+        sess.excel = None
+        if sess.step in {"pdf_extract", "pdf_compress", "pdf_merge", "case_lookup", "excel"}:
             sess.step = ""
             sess.pdf_document = None
             sess.pdf_merge = None
@@ -2019,6 +2181,7 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         return
 
     if poll_action or poll_input:
+        sess.excel = None
         sess.step = ""
         sess.consultation = None
         sess.pdf_document = None
@@ -2030,6 +2193,23 @@ def handle(target: dict, text: str, payload: str = "", callback_id: str = "", so
         handle_poll_menu(target, sess, poll_action, text)
         return
     sess.poll_draft = None
+
+    if callback_id and (action == "excel_tools" or action.startswith("excel:")):
+        sess.consultation = None
+        sess.assignment_request = None
+        sess.assignment_pending = ""
+        sess.pdf_document = None
+        sess.pdf_merge = None
+        sess.case_lookup = None
+        sess.case_choices.clear()
+        handle_excel(target, sess, action, "")
+        return
+    if sess.step == "excel":
+        if not (payload or callback_id or text.startswith("/")):
+            handle_excel(target, sess, "", text)
+            return
+        sess.excel = None
+        sess.step = ""
 
     assignment_action = callback_id and (action in {"assignment_control", "assignments"} or action.startswith("assignments:"))
     if sess.assignment_request and not (payload or callback_id or text.startswith("/")):
@@ -2318,6 +2498,7 @@ def main() -> int:
     if gigachat.AUTH_KEY:
         threading.Thread(target=consultation_worker, daemon=True).start()
     threading.Thread(target=pdf_worker, daemon=True).start()
+    threading.Thread(target=excel_worker, daemon=True).start()
     threading.Thread(target=case_lookup_worker, daemon=True).start()
     threading.Thread(target=case_tracking_worker, daemon=True).start()
     for _ in range(2):

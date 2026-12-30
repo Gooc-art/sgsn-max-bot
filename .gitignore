@@ -6,3 +6,5 @@ venv/
 .env
 .env.*
 !.env.max.example
+
+.xlsx-deps/
